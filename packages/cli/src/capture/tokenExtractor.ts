@@ -7,6 +7,7 @@
 
 import type { Page } from "puppeteer-core";
 import type { DesignTokens } from "./types.js";
+import { normalizeDesignTokens } from "./designTokens.js";
 
 // The entire extraction runs as a single string-based evaluate
 // to avoid tsx __name injection into the browser context.
@@ -386,7 +387,7 @@ const EXTRACT_SCRIPT = `(() => {
       viewBox: svg.getAttribute("viewBox") || undefined,
       width: Math.round(rect.width),
       height: Math.round(rect.height),
-      outerHTML: svg.outerHTML.slice(0, 10000),
+      outerHTML: svg.outerHTML,
       isLogo: isLogo
     };
   }).filter(Boolean).slice(0, 50);
@@ -524,5 +525,5 @@ const EXTRACT_SCRIPT = `(() => {
 })()`;
 
 export async function extractTokens(page: Page): Promise<DesignTokens> {
-  return page.evaluate(EXTRACT_SCRIPT) as Promise<DesignTokens>;
+  return normalizeDesignTokens(await page.evaluate(EXTRACT_SCRIPT));
 }

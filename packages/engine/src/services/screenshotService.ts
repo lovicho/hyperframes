@@ -7,8 +7,9 @@
 
 // fallow-ignore-file code-duplication
 import { type Page } from "puppeteer-core";
+import { isTransientScreenshotRefusal } from "./captureFailure.js";
+import { withVideoFrameSources, type VideoFrameUpdate } from "./videoFrameTransport.js";
 import { type CaptureOptions } from "../types.js";
-import { COLOR_GRADING_SOURCE_HIDDEN_ATTR } from "@hyperframes/core/color-grading";
 import {
   HF_COLOR_GRADING_CANVAS_ID_PREFIX,
   MEDIA_RENDER_ID_ATTR,
@@ -107,11 +108,75 @@ export async function probeBeginFrameLiveness(
  * Requires chrome-headless-shell with --enable-begin-frame-control and
  * --deterministic-mode flags.
  */
-// Cache the last valid screenshot buffer per page for hasDamage=false frames.
-// When Chrome reports no visual change, we reuse the previous frame rather than
-// attempting Page.captureScreenshot (which times out in beginFrame mode since
-// the compositor is paused).
-const lastFrameCache = new WeakMap<Page, Buffer>();
+// Per-page BeginFrame state. Probe-mode screenshots use noDisplayUpdates so they do not
+// leave residual damage for the next probe; any BeginFrame sent elsewhere moves the display
+// past the cached buffer, so callers must call forgetBeginFrameCapture first.
+const INITIAL_PROBE_DAMAGE_STREAK = 4;
+const REPROBE_DAMAGE_STREAK = 2;
+const INITIAL_DIRECT_BURST = 8;
+const MAX_DIRECT_BURST = 64;
+
+type BeginFramePageState =
+  | {
+      mode: "probe";
+      buffer: Buffer;
+      consecutiveDamage: number;
+      nextBurstSize: number;
+      reprobing: boolean;
+    }
+  | {
+      mode: "direct";
+      buffer: Buffer;
+      remaining: number;
+      nextBurstSize: number;
+    };
+
+const lastFrameCache = new WeakMap<Page, BeginFramePageState>();
+
+function initialProbeState(buffer: Buffer): BeginFramePageState {
+  return {
+    mode: "probe",
+    buffer,
+    consecutiveDamage: 0,
+    nextBurstSize: INITIAL_DIRECT_BURST,
+    reprobing: false,
+  };
+}
+
+function nextStateAfterCapture(
+  prev: BeginFramePageState | undefined,
+  buffer: Buffer,
+): BeginFramePageState {
+  if (!prev) return initialProbeState(buffer);
+  if (prev.mode === "probe") {
+    const consecutiveDamage = prev.consecutiveDamage + 1;
+    const streakLimit = prev.reprobing ? REPROBE_DAMAGE_STREAK : INITIAL_PROBE_DAMAGE_STREAK;
+    if (consecutiveDamage >= streakLimit) {
+      return {
+        mode: "direct",
+        buffer,
+        remaining: prev.nextBurstSize,
+        nextBurstSize: Math.min(prev.nextBurstSize * 2, MAX_DIRECT_BURST),
+      };
+    }
+    return { ...prev, buffer, consecutiveDamage };
+  }
+  const remaining = prev.remaining - 1;
+  if (remaining === 0) {
+    return {
+      mode: "probe",
+      buffer,
+      consecutiveDamage: 0,
+      nextBurstSize: prev.nextBurstSize,
+      reprobing: true,
+    };
+  }
+  return { ...prev, buffer, remaining };
+}
+
+export function forgetBeginFrameCapture(page: Page): void {
+  lastFrameCache.delete(page);
+}
 
 const PENDING_FRAME_RETRIES = 5;
 
@@ -140,11 +205,49 @@ async function sendBeginFrame(
   }
 }
 
+async function recoverCaptureWithoutScreenshot(
+  client: import("puppeteer-core").CDPSession,
+  page: Page,
+  state: BeginFramePageState,
+  screenshotTicks: number,
+  interval: number,
+  screenshot: {
+    readonly format: "png" | "jpeg";
+    readonly quality?: number;
+    readonly optimizeForSpeed: true;
+  },
+  frameIndex?: number,
+): Promise<BeginFrameResult> {
+  let retry: Awaited<ReturnType<typeof sendBeginFrame>>;
+  try {
+    retry = await sendBeginFrame(client, {
+      frameTimeTicks: screenshotTicks + 0.001,
+      interval,
+      screenshot,
+      noDisplayUpdates: false,
+    });
+  } catch (err) {
+    lastFrameCache.delete(page);
+    throw err;
+  }
+  if (retry.screenshotData) {
+    const buffer = Buffer.from(retry.screenshotData, "base64");
+    lastFrameCache.set(page, nextStateAfterCapture(state, buffer));
+    return { buffer, hasDamage: true };
+  }
+  lastFrameCache.delete(page);
+  const label = frameIndex !== undefined ? `frame ${frameIndex}` : `ticks ${screenshotTicks}`;
+  throw new Error(
+    `[BeginFrame] Capture for ${label} reported damage but omitted screenshotData on retry`,
+  );
+}
+
 export async function beginFrameCapture(
   page: Page,
   options: CaptureOptions,
   frameTimeTicks: number,
   interval: number,
+  frameIndex?: number,
 ): Promise<BeginFrameResult> {
   const client = await getCdpSession(page);
 
@@ -155,28 +258,63 @@ export async function beginFrameCapture(
     optimizeForSpeed: true,
   } as const;
 
-  const result = await sendBeginFrame(client, { frameTimeTicks, interval, screenshot });
+  const state = lastFrameCache.get(page);
+  const shouldProbe = state?.mode === "probe";
+  let screenshotTicks = frameTimeTicks;
+  if (shouldProbe) {
+    const probe = await sendBeginFrame(client, { frameTimeTicks, interval });
+    if (!probe.hasDamage) {
+      lastFrameCache.set(page, initialProbeState(state.buffer));
+      return { buffer: state.buffer, hasDamage: false };
+    }
+    screenshotTicks = frameTimeTicks + interval / 2;
+  }
+
+  let result: Awaited<ReturnType<typeof sendBeginFrame>>;
+  try {
+    result = await sendBeginFrame(client, {
+      frameTimeTicks: screenshotTicks,
+      interval,
+      screenshot,
+      noDisplayUpdates: shouldProbe,
+    });
+  } catch (err) {
+    // The probe already advanced the display, so the cached buffer is now stale.
+    if (shouldProbe) lastFrameCache.delete(page);
+    throw err;
+  }
 
   let buffer: Buffer;
   if (result.screenshotData) {
     buffer = Buffer.from(result.screenshotData, "base64");
-    lastFrameCache.set(page, buffer);
+    lastFrameCache.set(page, nextStateAfterCapture(state, buffer));
+  } else if (state) {
+    if (!shouldProbe && !result.hasDamage) {
+      lastFrameCache.set(page, initialProbeState(state.buffer));
+      return { buffer: state.buffer, hasDamage: false };
+    }
+    return recoverCaptureWithoutScreenshot(
+      client,
+      page,
+      state,
+      screenshotTicks,
+      interval,
+      screenshot,
+      frameIndex,
+    );
   } else {
-    const cached = lastFrameCache.get(page);
-    if (cached) {
-      buffer = cached;
-    } else {
-      // Frame 0 always has damage, so this path is near-unreachable.
-      // Force a composite with a tiny time advance.
-      const fallback = await sendBeginFrame(client, {
-        frameTimeTicks: frameTimeTicks + 0.001,
-        interval,
-        screenshot,
-      });
-      buffer = fallback.screenshotData
-        ? Buffer.from(fallback.screenshotData, "base64")
-        : Buffer.alloc(0);
-      if (buffer.length > 0) lastFrameCache.set(page, buffer);
+    // Frame 0 always has damage, so this path is near-unreachable.
+    // Force a composite with a tiny time advance.
+    const fallback = await sendBeginFrame(client, {
+      frameTimeTicks: frameTimeTicks + 0.001,
+      interval,
+      screenshot,
+    });
+    buffer = fallback.screenshotData
+      ? Buffer.from(fallback.screenshotData, "base64")
+      : Buffer.alloc(0);
+    if (buffer.length > 0) {
+      lastFrameCache.set(page, initialProbeState(buffer));
     }
   }
 
@@ -220,22 +358,48 @@ export async function pageContentExceedsCaptureHeight(
  * exactly the same caveat called out on `captureScreenshotWithAlpha` /
  * `captureAlphaPng`. Keeping the fast path for opaque jpeg captures is fine.
  */
+const SCREENSHOT_CAPTURE_RETRIES = 2;
+const SCREENSHOT_RETRY_BASE_DELAY_MS = 150;
+
+export async function sendCaptureScreenshot(
+  client: import("puppeteer-core").CDPSession,
+  params: Parameters<typeof client.send<"Page.captureScreenshot">>[1],
+  onRetry?: () => void,
+) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await client.send("Page.captureScreenshot", params);
+    } catch (err: unknown) {
+      if (isTransientScreenshotRefusal(err) && attempt < SCREENSHOT_CAPTURE_RETRIES) {
+        onRetry?.();
+        await new Promise((r) => setTimeout(r, SCREENSHOT_RETRY_BASE_DELAY_MS * 2 ** attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 export async function pageScreenshotCapture(page: Page, options: CaptureOptions): Promise<Buffer> {
   const client = await getCdpSession(page);
   const isPng = options.format === "png";
   const dpr = options.deviceScaleFactor ?? 1;
   const clip = { x: 0, y: 0, width: options.width, height: options.height, scale: dpr };
-  const result = await client.send("Page.captureScreenshot", {
-    format: isPng ? "png" : "jpeg",
-    quality: isPng ? undefined : (options.quality ?? 80),
-    fromSurface: true,
-    // Use Chrome's faster viewport-bound screenshot path by default. Callers
-    // opt into the beyond-viewport path only for known compositor edge cases,
-    // such as native video surfaces in tall portrait renders.
-    captureBeyondViewport: options.captureBeyondViewport ?? false,
-    optimizeForSpeed: !isPng,
-    clip,
-  });
+  const result = await sendCaptureScreenshot(
+    client,
+    {
+      format: isPng ? "png" : "jpeg",
+      quality: isPng ? undefined : (options.quality ?? 80),
+      fromSurface: true,
+      // Use Chrome's faster viewport-bound screenshot path by default. Callers
+      // opt into the beyond-viewport path only for known compositor edge cases,
+      // such as native video surfaces in tall portrait renders.
+      captureBeyondViewport: options.captureBeyondViewport ?? false,
+      optimizeForSpeed: !isPng,
+      clip,
+    },
+    options.onScreenshotRetry,
+  );
   return Buffer.from(result.data, "base64");
 }
 
@@ -255,6 +419,7 @@ export async function captureScreenshotWithAlpha(
   page: Page,
   width: number,
   height: number,
+  onRetry?: () => void,
 ): Promise<Buffer> {
   const client = await getCdpSession(page);
   // Force transparent background so the screenshot has a real alpha channel
@@ -262,14 +427,18 @@ export async function captureScreenshotWithAlpha(
     color: { r: 0, g: 0, b: 0, a: 0 },
   });
   try {
-    const result = await client.send("Page.captureScreenshot", {
-      format: "png",
-      fromSurface: true,
-      // Preserve the #1094 tall-portrait edge-clipping guard on HDR alpha captures.
-      captureBeyondViewport: true,
-      optimizeForSpeed: false, // `true` uses a zero-alpha-aware fast path that crushes real alpha values — observed empirically, CDP docs don't spell it out
-      clip: { x: 0, y: 0, width, height, scale: 1 },
-    });
+    const result = await sendCaptureScreenshot(
+      client,
+      {
+        format: "png",
+        fromSurface: true,
+        // Preserve the #1094 tall-portrait edge-clipping guard on HDR alpha captures.
+        captureBeyondViewport: true,
+        optimizeForSpeed: false, // `true` uses a zero-alpha-aware fast path that crushes real alpha values — observed empirically, CDP docs don't spell it out
+        clip: { x: 0, y: 0, width, height, scale: 1 },
+      },
+      onRetry,
+    );
     return Buffer.from(result.data, "base64");
   } finally {
     // Restore opaque background even if captureScreenshot throws, otherwise
@@ -283,18 +452,26 @@ export async function captureScreenshotWithAlpha(
  * [data-composition-id] roots (nested too) keep their background unless clearCompositionRoot (HDR layered pass).
  * A repeat call rewrites the rule, so the last call wins.
  */
+/** Whether frames must carry alpha. PNG alone does not imply it: motion blur captures opaque output as PNG. */
+export function capturesAlpha(options: Pick<CaptureOptions, "format" | "transparent">): boolean {
+  return options.transparent ?? options.format === "png";
+}
+
 const TRANSPARENT_BG_STYLE_ID = "__hf_transparent_bg__";
 
 export async function initTransparentBackground(
   page: Page,
-  { clearCompositionRoot = false }: { clearCompositionRoot?: boolean } = {},
+  {
+    clearCompositionRoot = false,
+    hideElementIds = [],
+  }: { clearCompositionRoot?: boolean; hideElementIds?: readonly string[] } = {},
 ): Promise<void> {
   const client = await getCdpSession(page);
   await client.send("Emulation.setDefaultBackgroundColorOverride", {
     color: { r: 0, g: 0, b: 0, a: 0 },
   });
   await page.evaluate(
-    (styleId: string, clearCompositionRoot: boolean) => {
+    (styleId: string, clearCompositionRoot: boolean, hideIds: string[]) => {
       const selector = clearCompositionRoot ? "html,body,[data-composition-id]" : "html,body";
       let style = document.getElementById(styleId);
       if (!style) {
@@ -302,11 +479,24 @@ export async function initTransparentBackground(
         style.id = styleId;
         document.head.appendChild(style);
       }
-      style.textContent = `${selector}{background:transparent !important;background-color:transparent !important;background-image:none !important;}`;
+      const hidden = hideIds.map((id) => `#${CSS.escape(id)}`).join(",");
+      style.textContent =
+        `${selector}{background:transparent !important;background-color:transparent !important;background-image:none !important;}` +
+        (hidden ? `${hidden}{visibility:hidden !important;}` : "");
     },
     TRANSPARENT_BG_STYLE_ID,
     clearCompositionRoot,
+    [...hideElementIds],
   );
+}
+
+/** The layered compositor's view of the page (backgrounds cleared) over opaque black. */
+export async function initLayeredOpaqueBackground(page: Page): Promise<void> {
+  await initTransparentBackground(page, { clearCompositionRoot: true });
+  const client = await getCdpSession(page);
+  await client.send("Emulation.setDefaultBackgroundColorOverride", {
+    color: { r: 0, g: 0, b: 0, a: 1 },
+  });
 }
 
 /**
@@ -317,16 +507,25 @@ export async function initTransparentBackground(
  * Faster than captureScreenshotWithAlpha() for per-frame use in the HDR
  * two-pass compositing loop.
  */
-export async function captureAlphaPng(page: Page, width: number, height: number): Promise<Buffer> {
+export async function captureAlphaPng(
+  page: Page,
+  width: number,
+  height: number,
+  onRetry?: () => void,
+): Promise<Buffer> {
   const client = await getCdpSession(page);
-  const result = await client.send("Page.captureScreenshot", {
-    format: "png",
-    fromSurface: true,
-    // Preserve the #1094 tall-portrait edge-clipping guard on HDR alpha captures.
-    captureBeyondViewport: true,
-    optimizeForSpeed: false, // must be false to preserve alpha
-    clip: { x: 0, y: 0, width, height, scale: 1 },
-  });
+  const result = await sendCaptureScreenshot(
+    client,
+    {
+      format: "png",
+      fromSurface: true,
+      // Preserve the #1094 tall-portrait edge-clipping guard on HDR alpha captures.
+      captureBeyondViewport: true,
+      optimizeForSpeed: false, // must be false to preserve alpha
+      clip: { x: 0, y: 0, width, height, scale: 1 },
+    },
+    onRetry,
+  );
   return Buffer.from(result.data, "base64");
 }
 
@@ -637,21 +836,40 @@ export async function ensureRenderFrameSiblings(page: Page): Promise<void> {
  * cache entry for a frame that never reached the page, which would otherwise
  * short-circuit the next inject at the same frameIndex and leave the host's
  * first visible frame blank.
+ *
+ * `restyleIds` keep their current picture and only re-copy the video's style.
  */
 export async function injectVideoFramesBatch(
   page: Page,
   updates: Array<{ videoId: string; dataUri: string }>,
+  restyleIds: readonly string[] = [],
 ): Promise<string[]> {
-  if (updates.length === 0) return [];
+  if (updates.length === 0 && restyleIds.length === 0) return [];
+  return withVideoFrameSources(page, updates, (resolved) =>
+    injectResolvedVideoFramesBatch(page, resolved, restyleIds),
+  );
+}
+
+async function injectResolvedVideoFramesBatch(
+  page: Page,
+  updates: VideoFrameUpdate[],
+  restyleIds: readonly string[],
+): Promise<string[]> {
+  // Build the sibling id with core's function rather than a template here,
+  // so the id the readers look up has exactly one definition.
+  const items: Array<Partial<VideoFrameUpdate> & { videoId: string; frameId: string }> = [
+    ...updates,
+    ...restyleIds.map((videoId) => ({ videoId })),
+  ].map((item) => ({ ...item, frameId: renderFrameIdForRenderId(item.videoId) }));
   return await page.evaluate(
     // fallow-ignore-next-line complexity
     async (
-      items: Array<{ videoId: string; dataUri: string; frameId: string }>,
+      items: Array<Partial<VideoFrameUpdate> & { videoId: string; frameId: string }>,
       visualProperties: string[],
-      colorGradingSourceHiddenAttr: string,
     ) => {
       const injectedIds: string[] = [];
       const pendingDecodes: Array<Promise<void>> = [];
+      const imagesToPublish: HTMLImageElement[] = [];
       const replacementLayoutProperties = new Set([
         "width",
         "height",
@@ -707,6 +925,8 @@ export async function injectVideoFramesBatch(
 
         let img = video.nextElementSibling as HTMLImageElement | null;
         const hasImg = img !== null && img.classList.contains("__render_frame__");
+        const restyleOnly = item.dataUri === undefined;
+        if (restyleOnly && !hasImg) continue;
 
         if (isVisualAncestorHidden(video)) {
           // Don't paint a frame over a hidden host — if an existing replacement
@@ -729,11 +949,7 @@ export async function injectVideoFramesBatch(
         // `opacity: 0`), so its computed opacity is preserved across seeks
         // and accurately reflects the user's intent on every frame.
         const opacityParsed = parseFloat(computedStyle.opacity);
-        const computedOpacity = video.hasAttribute(colorGradingSourceHiddenAttr)
-          ? 1
-          : Number.isNaN(opacityParsed)
-            ? 1
-            : opacityParsed;
+        const computedOpacity = Number.isNaN(opacityParsed) ? 1 : opacityParsed;
 
         // Measure first: an in-flow bordered <img> sibling would shrink the video's flex box.
         const videoRect = video.getBoundingClientRect();
@@ -793,10 +1009,15 @@ export async function injectVideoFramesBatch(
         img.style.objectPosition = computedStyle.objectPosition;
         img.style.zIndex = computedStyle.zIndex;
 
+        // Publish after full decode so raster cannot race it with a reduced JPEG decode.
+        img.style.setProperty("visibility", "hidden", "important");
         img.decoding = "sync";
-        if (img.getAttribute("src") !== item.dataUri) {
+        if (item.dataUri !== undefined && img.getAttribute("src") !== item.dataUri) {
+          if (item.crossOrigin) img.crossOrigin = item.crossOrigin;
+          else img.removeAttribute("crossorigin");
           img.src = item.dataUri;
-          const source = item.dataUri.startsWith("data:") ? "inline frame" : item.dataUri;
+          const source =
+            item.sourceLabel ?? (item.dataUri.startsWith("data:") ? "inline frame" : item.dataUri);
           pendingDecodes.push(
             img.decode().catch((error: unknown) => {
               throw new Error(
@@ -808,29 +1029,27 @@ export async function injectVideoFramesBatch(
           );
         }
         img.style.opacity = String(computedOpacity);
-        img.style.visibility = "visible";
+        imagesToPublish.push(img);
         // Hide the native <video> with visibility only — never clobber inline
         // opacity, so subsequent reads (and queryElementStacking) see the real
         // GSAP-controlled value.
         video.style.setProperty("visibility", "hidden", "important");
         video.style.setProperty("pointer-events", "none", "important");
-        injectedIds.push(item.videoId);
+        if (!restyleOnly) injectedIds.push(item.videoId);
       }
       if (pendingDecodes.length > 0) {
         await Promise.all(pendingDecodes);
       }
-      if (injectedIds.length > 0) {
+      for (const img of imagesToPublish) img.style.visibility = "visible";
+      if (imagesToPublish.length > 0) {
         const redraw = (window as Window & { __hf?: { colorGrading?: { redraw?: () => void } } })
           .__hf?.colorGrading?.redraw;
         redraw?.();
       }
       return injectedIds;
     },
-    // Build the sibling id with core's function rather than a template here,
-    // so the id the readers look up has exactly one definition.
-    updates.map((update) => ({ ...update, frameId: renderFrameIdForRenderId(update.videoId) })),
+    items,
     [...MEDIA_VISUAL_STYLE_PROPERTIES],
-    COLOR_GRADING_SOURCE_HIDDEN_ATTR,
   );
 }
 
@@ -840,7 +1059,7 @@ export async function syncVideoFrameVisibility(
 ): Promise<void> {
   await page.evaluate(
     // fallow-ignore-next-line complexity
-    (ids: string[], colorGradingSourceHiddenAttr: string) => {
+    (ids: string[]) => {
       // Mirror the ancestor-visibility guard from `injectVideoFramesBatch`.
       // See that copy for the full rationale on why `visibility: hidden` is
       // narrowed to sub-composition hosts only — keep these two functions in
@@ -876,7 +1095,7 @@ export async function syncVideoFrameVisibility(
         const img = video.nextElementSibling as HTMLElement | null;
         const hasImg = img && img.classList.contains("__render_frame__");
         const ancestorHidden = isVisualAncestorHidden(video);
-        const visible = active.has(video.id) && !ancestorHidden;
+        const visible = active.has(window.__hfMediaId?.(video) || video.id) && !ancestorHidden;
         if (visible) {
           // Active video: show injected <img>, hide native <video>.
           // Do NOT clobber inline opacity here — GSAP-controlled opacity must
@@ -885,10 +1104,7 @@ export async function syncVideoFrameVisibility(
           // its computed opacity.
           video.style.setProperty("visibility", "hidden", "important");
           video.style.setProperty("pointer-events", "none", "important");
-          if (hasImg) {
-            if (video.hasAttribute(colorGradingSourceHiddenAttr)) img.style.opacity = "1";
-            img.style.visibility = "visible";
-          }
+          if (hasImg) img.style.visibility = "visible";
         } else {
           // Inactive (or ancestor-hidden) video: hide both. Use visibility only
           // (never opacity) so we never clobber GSAP-controlled inline opacity.
@@ -907,6 +1123,5 @@ export async function syncVideoFrameVisibility(
       }
     },
     activeVideoIds,
-    COLOR_GRADING_SOURCE_HIDDEN_ATTR,
   );
 }

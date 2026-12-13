@@ -17,14 +17,22 @@ import {
   type HfAudioFxChain,
   type HfAudioFxNode,
 } from "./audioFx.js";
+import { windowDb, windowSizeFor } from "./audioAnalysis";
+import { fft } from "./fft";
+
+/** A symmetric Hann window of `size` samples. */
+function hannWindow(size: number): Float32Array {
+  const window = new Float32Array(size);
+  for (let i = 0; i < size; i++) window[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (size - 1));
+  return window;
+}
 
 export const HF_AUDIO_CARVE_ATTR = "data-fx-carve";
 
 /** Third-octave centres spanning the range speech actually occupies. */
 const CANDIDATE_CENTERS_HZ = [160, 250, 400, 630, 1000, 1600, 2500, 4000, 6000] as const;
 
-const FRAME = 4096;
-const HOP = 2048;
+const FRAME_SECONDS = 4096 / 48_000;
 
 export interface HfCarveBand {
   freq: number;
@@ -351,6 +359,8 @@ function powerSpectrum(
   mono: Float32Array,
   sampleRate: number,
 ): { freqs: number[]; power: number[] } {
+  const FRAME = windowSizeFor(sampleRate, FRAME_SECONDS);
+  const HOP = FRAME / 2;
   const n = Math.max(mono.length, FRAME);
   const padded =
     mono.length >= FRAME
@@ -361,8 +371,7 @@ function powerSpectrum(
           return p;
         })();
 
-  const window = new Float32Array(FRAME);
-  for (let i = 0; i < FRAME; i++) window[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (FRAME - 1));
+  const window = hannWindow(FRAME);
 
   const bins = FRAME / 2 + 1;
   const acc = new Float64Array(bins);
@@ -397,42 +406,6 @@ function powerSpectrum(
     power.push(acc[k]! / frames);
   }
   return { freqs, power };
-}
-
-/** In-place iterative radix-2 FFT. */
-function fft(re: Float64Array, im: Float64Array): void {
-  const n = re.length;
-  for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (i < j) {
-      [re[i], re[j]] = [re[j]!, re[i]!];
-      [im[i], im[j]] = [im[j]!, im[i]!];
-    }
-  }
-  for (let len = 2; len <= n; len <<= 1) {
-    const ang = (-2 * Math.PI) / len;
-    const wr = Math.cos(ang);
-    const wi = Math.sin(ang);
-    for (let i = 0; i < n; i += len) {
-      let cr = 1;
-      let ci = 0;
-      for (let k = 0; k < len / 2; k++) {
-        const ur = re[i + k]!;
-        const ui = im[i + k]!;
-        const vr = re[i + k + len / 2]! * cr - im[i + k + len / 2]! * ci;
-        const vi = re[i + k + len / 2]! * ci + im[i + k + len / 2]! * cr;
-        re[i + k] = ur + vr;
-        im[i + k] = ui + vi;
-        re[i + k + len / 2] = ur - vr;
-        im[i + k + len / 2] = ui - vi;
-        const ncr = cr * wr - ci * wi;
-        ci = cr * wi + ci * wr;
-        cr = ncr;
-      }
-    }
-  }
 }
 
 function bandPower(freqs: number[], power: number[], center: number): number {
@@ -636,8 +609,8 @@ export function analyseCarveDynamics(
 ): HfCarveDynamics[] {
   if (voice.length === 0 || bands.length === 0) return [];
 
-  const window = new Float32Array(FRAME);
-  for (let i = 0; i < FRAME; i++) window[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / (FRAME - 1));
+  const FRAME = windowSizeFor(sampleRate, FRAME_SECONDS);
+  const window = hannWindow(FRAME);
 
   // One window per emitted point, so the hop is what keeps the lane in budget.
   const hop = Math.max(FRAME, Math.ceil(voice.length / POINT_BUDGET));
@@ -689,21 +662,6 @@ export function analyseCarveDynamics(
   });
 }
 
-/** Level in dB of one window, or -Infinity for silence. */
-function windowDb(samples: Float32Array, from: number, count: number): number {
-  let sum = 0;
-  let n = 0;
-  for (let i = from; i < from + count; i++) {
-    const s = samples[i];
-    if (s === undefined) break;
-    sum += s * s;
-    n += 1;
-  }
-  if (n === 0) return Number.NEGATIVE_INFINITY;
-  const rms = Math.sqrt(sum / n);
-  return rms > 0 ? 20 * Math.log10(rms) : Number.NEGATIVE_INFINITY;
-}
-
 /**
  * The level envelope that keeps a bed under a voice.
  *
@@ -727,6 +685,7 @@ export function analyseCarveDuck(
 ): { t: number; v: number }[] {
   if (voice.length === 0 || profile.duckDb <= 0) return [];
 
+  const FRAME = windowSizeFor(sampleRate, FRAME_SECONDS);
   const hop = Math.max(FRAME, Math.ceil(voice.length / POINT_BUDGET));
   const bedOffset = Math.round(offsetSeconds * sampleRate);
 

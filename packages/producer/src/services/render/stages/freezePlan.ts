@@ -14,24 +14,36 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join, relative, resolve } from "node:path";
 
 import type { Fps } from "@hyperframes/core";
+import {
+  REFERENCE_BACKGROUND_FIELD,
+  referenceBackgroundResult,
+  type CaptureOverrides,
+  type CapturePlan,
+  type ReferenceBackgroundResult,
+  type ProresProfile,
+} from "@hyperframes/engine";
+import type { RenderRequestOptions } from "../../../renderRequest.js";
+import type { TransitionRange } from "../../hdrCompositor.js";
 import { PLAN_PROTOCOL_V1 } from "../../distributed/planProtocol.js";
 import {
   canonicalJsonStringify,
   computePlanHash,
   type PlanAssetHash,
   type PlanDimensions,
-  sha256Hex,
+  sha256File,
+  sha256FileAsync,
 } from "./planHash.js";
 
 /**
  * The encoder configuration locked in at plan time.
  */
-export interface LockedRenderConfig {
+export interface LockedRenderConfig extends Pick<RenderRequestOptions, "pageMotionBlur"> {
   // Capture
   captureMode: "beginframe" | "screenshot";
   forceScreenshot: boolean;
   deviceScaleFactor: number;
   useLayeredHdrComposite: boolean;
+  transitionFrames?: Array<Pick<TransitionRange, "startFrame" | "endFrame">>;
   /** Hard-pinned to "software" in v1 distributed renders. */
   browserGpuMode: "software";
   warmupTicks: number;
@@ -51,9 +63,13 @@ export interface LockedRenderConfig {
    */
   quality: "draft" | "standard" | "high";
   ffmpegVersion: string;
+  proresProfile?: ProresProfile;
   preset: string;
   crf?: number;
   bitrate?: string;
+  maxBitrate?: string;
+  bufferSize?: string;
+  keyframeIntervalFrames?: number;
   /**
    * VP9-only: new WebM plans persist the resolved libvpx-vp9 `-cpu-used`
    * value so distributed workers reproduce the controller's speed/quality
@@ -62,6 +78,12 @@ export interface LockedRenderConfig {
    * replay those with the historical distributed VP9 value.
    */
   vp9CpuUsed?: number;
+  windowsBeginFrame?: true;
+  setupChecked?: true;
+  /** Every capture setting as the controller resolved it; workers take it whole. */
+  capturePlan?: CapturePlan;
+  useDrawElement?: boolean;
+  captureOverrides?: CaptureOverrides;
   /** Equal to chunkSize for closed-GOP concat-copy. */
   gopSize: number;
   closedGop: true;
@@ -93,9 +115,12 @@ export interface LockedRenderConfig {
    * before this field existed.
    */
   variables?: Record<string, unknown>;
+
+  chunksCarryAudio?: true;
+  separateAudio?: true;
 }
 
-export interface CompositionMetadataJson {
+export interface CompositionMetadataJson extends Partial<ReferenceBackgroundResult> {
   durationSeconds: number;
   width: number;
   height: number;
@@ -110,6 +135,7 @@ export interface ChunkSliceJson {
   startFrame: number;
   /** Exclusive upper bound — chunk workers iterate frames in `[startFrame, endFrame)`. */
   endFrame: number;
+  captureCost?: number;
 }
 
 /**
@@ -134,6 +160,7 @@ export interface FreezePlanInput {
   totalFrames: number;
   /** Whether the plan's mixed-audio artifact was produced. */
   hasAudio: boolean;
+  digests?: PlanFileDigests;
 }
 
 export interface FreezePlanResult {
@@ -159,9 +186,29 @@ const HASH_EXCLUDED_PLAN_FILES = new Set<string>([
   COMPILED_INDEX_RELATIVE_PATH,
 ]);
 
+/** sha256 by absolute path. A staged plan file never changes, so one plan hashes it once. */
+export type PlanFileDigests = Map<string, string>;
+
+export function planFileSha256(absolutePath: string, digests?: PlanFileDigests): string {
+  let sha256 = digests?.get(absolutePath);
+  if (sha256 === undefined) {
+    sha256 = sha256File(absolutePath);
+    digests?.set(absolutePath, sha256);
+  }
+  return sha256;
+}
+
+/** Hash every file under `dir` into `digests` without blocking the event loop. */
+export async function prehashPlanFiles(dir: string, digests: PlanFileDigests): Promise<void> {
+  if (!existsSync(dir)) return;
+  for (const { absolutePath } of listPlanFiles(dir)) {
+    if (!digests.has(absolutePath)) digests.set(absolutePath, await sha256FileAsync(absolutePath));
+  }
+}
+
 /**
  * Recursively drop keys whose value is `undefined`. Preserves arrays and
- * primitive leaves. Used to sanitize the `LockedRenderConfig` before
+ * primitive leaves. Sanitizes the `LockedRenderConfig` before
  * canonical-JSON serialization so optional fields collapse to "absent"
  * rather than tripping `canonicalJsonStringify`'s undefined-rejection.
  */
@@ -219,7 +266,10 @@ function listPlanFiles(planDir: string): Array<{ planRelativePath: string; absol
  * the compiled HTML bytes (mixed verbatim into `planHash`) and the
  * sorted-by-path asset hashes.
  */
-function collectPlanAssetShas(planDir: string): {
+function collectPlanAssetShas(
+  planDir: string,
+  digests?: PlanFileDigests,
+): {
   compositionHtml: Uint8Array;
   assets: PlanAssetHash[];
 } {
@@ -232,8 +282,10 @@ function collectPlanAssetShas(planDir: string): {
       continue;
     }
     if (HASH_EXCLUDED_PLAN_FILES.has(file.planRelativePath)) continue;
-    const bytes = readFileSync(file.absolutePath);
-    assets.push({ path: file.planRelativePath, sha256: sha256Hex(bytes) });
+    assets.push({
+      path: file.planRelativePath,
+      sha256: planFileSha256(file.absolutePath, digests),
+    });
   }
   if (compositionHtml === null) {
     throw new Error(
@@ -242,6 +294,26 @@ function collectPlanAssetShas(planDir: string): {
     );
   }
   return { compositionHtml, assets };
+}
+
+/** Plan file left in remote storage: hashed and published by digest, never copied into the plan. */
+export interface PlanRemoteFile {
+  readonly path: string;
+  readonly sha256: string;
+  readonly sizeBytes: number;
+}
+
+const PLAN_REMOTE_FILES_RELATIVE_PATH = "meta/remote-files.json";
+
+export function writePlanRemoteFiles(planDir: string, files: readonly PlanRemoteFile[]): void {
+  if (files.length === 0) return;
+  const sorted = [...files].sort((a, b) => (a.path < b.path ? -1 : 1));
+  writeFileSync(join(planDir, PLAN_REMOTE_FILES_RELATIVE_PATH), JSON.stringify(sorted), "utf-8");
+}
+
+export function readPlanRemoteFiles(planDir: string): PlanRemoteFile[] {
+  const path = join(planDir, PLAN_REMOTE_FILES_RELATIVE_PATH);
+  return existsSync(path) ? (JSON.parse(readFileSync(path, "utf-8")) as PlanRemoteFile[]) : [];
 }
 
 /**
@@ -260,7 +332,7 @@ function collectPlanAssetShas(planDir: string): {
  * callers should catch those as `MISSING_PLAN_ARTIFACT` rather than
  * lumping them with hash drift.
  */
-export function recomputePlanHashFromPlanDir(planDir: string): string {
+export function recomputePlanHashFromPlanDir(planDir: string, digests?: PlanFileDigests): string {
   const planJsonPath = join(planDir, "plan.json");
   const encoderJsonPath = join(planDir, "meta", "encoder.json");
   if (!existsSync(planJsonPath)) {
@@ -283,7 +355,7 @@ export function recomputePlanHashFromPlanDir(planDir: string): string {
   // normalization differences, and Node version skew on number printing.
   const encoderConfigCanonicalJson = readFileSync(encoderJsonPath, "utf-8");
 
-  const { compositionHtml, assets } = collectPlanAssetShas(planDir);
+  const { compositionHtml, assets } = collectPlanAssetShas(planDir, digests);
 
   return computePlanHash({
     compositionHtml,
@@ -316,6 +388,7 @@ export async function freezePlan(input: FreezePlanInput): Promise<FreezePlanResu
     durationSeconds,
     totalFrames,
     hasAudio,
+    digests,
   } = input;
 
   if (!existsSync(planDir)) {
@@ -343,7 +416,7 @@ export async function freezePlan(input: FreezePlanInput): Promise<FreezePlanResu
 
   writeFileSync(join(metaDir, "chunks.json"), `${JSON.stringify(chunks, null, 2)}\n`, "utf-8");
 
-  const { compositionHtml, assets } = collectPlanAssetShas(planDir);
+  const { compositionHtml, assets } = collectPlanAssetShas(planDir, digests);
 
   const planHash = computePlanHash({
     compositionHtml,
@@ -356,6 +429,7 @@ export async function freezePlan(input: FreezePlanInput): Promise<FreezePlanResu
   });
 
   const planJson = {
+    ...referenceBackgroundResult(composition[REFERENCE_BACKGROUND_FIELD]),
     protocol: PLAN_PROTOCOL_V1,
     planHash,
     producerVersion,

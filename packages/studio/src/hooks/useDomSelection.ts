@@ -1,9 +1,5 @@
-import { useState, useCallback, useRef, useEffect } from "react";
+import { useState, useCallback, useMemo, useRef, useEffect } from "react";
 import type { TimelineElement } from "../player";
-import {
-  getAllPreviewTargetsFromPointer,
-  getPreviewTargetFromPointer,
-} from "../utils/studioPreviewHelpers";
 import {
   domEditSelectionsEqual,
   domEditSelectionsTargetSame,
@@ -12,16 +8,23 @@ import {
   replaceDomEditGroupSelection,
   seedDomEditGroupWithSelection,
 } from "../utils/domEditHelpers";
+import { type DomEditSelection } from "../components/editor/domEditing";
 import {
-  findElementForSelection,
-  findElementForTimelineElement,
-  resolveDomEditSelection,
-  type DomEditSelection,
-} from "../components/editor/domEditing";
+  elementWithin,
+  findPointerTarget,
+  findPointerTargets,
+  findSelectionElement,
+  resolveFoundSelection,
+  selectionElementLive,
+} from "../components/editor/previewSelection";
+import type { PreviewElement } from "../player/lib/previewElements";
 import { reapplyPositionEditsAfterSeek } from "../components/editor/manualEdits";
+import { holdScenesOf } from "../utils/sceneHold";
 import { useStudioTestHooks } from "./useStudioTestHooks";
 import { logSelect } from "../utils/selectDebug";
+import type { MarqueeSelectionMode } from "../utils/marqueeGeometry";
 import { announceTimelineSelection as announceSelectionToTimeline } from "./domSelectionTimelineMirror";
+import { buildTimelineSelection, sharingRunningBuilds } from "./timelineSelectionBuild";
 import type {
   ApplyDomSelectionOptions,
   ResolveDomSelectionOptions,
@@ -35,6 +38,15 @@ export type {
   UseDomSelectionParams,
   UseDomSelectionReturn,
 } from "./useDomSelectionTypes";
+
+/** A refreshed group lands only when it found someone and the user has not picked another meanwhile. */
+function groupStillLive(
+  live: { current: DomEditSelection[] },
+  refreshed: DomEditSelection[],
+  next: DomEditSelection[],
+): boolean {
+  return next.length > 0 && live.current === refreshed;
+}
 
 // ── Hook ──
 
@@ -89,6 +101,7 @@ export function useDomSelection({
       announceSelectionToTimeline(
         {
           timelineElements,
+          activeCompPath,
           getTimelineSelectionSet,
           setSelectedTimelineElementId,
           setTimelineSelectionSet,
@@ -98,6 +111,7 @@ export function useDomSelection({
         replaceSet,
       ),
     [
+      activeCompPath,
       getTimelineSelectionSet,
       setSelectedTimelineElementId,
       setTimelineSelectionSet,
@@ -174,7 +188,7 @@ export function useDomSelection({
       // Selecting something outside the drilled-into group exits the drill-in, so
       // a later click on the group selects it as a unit again (non-sticky drill-in).
       const activeGroup = activeGroupElementRef.current;
-      if (activeGroup && nextSelection && !activeGroup.contains(nextSelection.element)) {
+      if (activeGroup && nextSelection && !elementWithin(activeGroup, nextSelection.element)) {
         activeGroupElementRef.current = null;
         setActiveGroupElementState(null);
       }
@@ -188,11 +202,13 @@ export function useDomSelection({
             setRightPanelTab("design");
           }
         }
-        announceTimelineSelection(nextGroup, nextSelection, isAdditiveSelection);
+        if (options?.announce !== false) {
+          announceTimelineSelection(nextGroup, nextSelection, isAdditiveSelection);
+        }
         return;
       }
 
-      announceTimelineSelection([], null);
+      if (options?.announce !== false) announceTimelineSelection([], null);
     },
     [announceTimelineSelection, setRightCollapsed, setRightPanelTab],
   );
@@ -214,8 +230,12 @@ export function useDomSelection({
   );
 
   const buildDomSelectionFromTarget = useCallback(
-    (target: HTMLElement, options?: ResolveDomSelectionOptions) => {
-      return resolveDomEditSelection(target, {
+    (
+      target: HTMLElement | PreviewElement,
+      options?: ResolveDomSelectionOptions,
+      iframe = previewIframeRef.current,
+    ) => {
+      return resolveFoundSelection(iframe, target, {
         activeCompositionPath: activeCompPath,
         isMasterView,
         preferClipAncestor: options?.preferClipAncestor,
@@ -229,7 +249,7 @@ export function useDomSelection({
         projectId,
       });
     },
-    [activeCompPath, isMasterView, projectId],
+    [activeCompPath, isMasterView, previewIframeRef, projectId],
   );
 
   const resolveDomSelectionFromPreviewPoint = useCallback(
@@ -250,7 +270,7 @@ export function useDomSelection({
       } catch {
         /* cross-origin guard */
       }
-      const target = getPreviewTargetFromPointer(iframe, clientX, clientY, activeCompPath);
+      const target = await findPointerTarget(iframe, clientX, clientY);
       if (!target) return null;
       return buildDomSelectionFromTarget(
         target,
@@ -266,7 +286,7 @@ export function useDomSelection({
             },
       );
     },
-    [activeCompPath, buildDomSelectionFromTarget, captionEditMode, previewIframeRef],
+    [buildDomSelectionFromTarget, captionEditMode, previewIframeRef],
   );
 
   const resolveAllDomSelectionsFromPreviewPoint = useCallback(
@@ -279,7 +299,7 @@ export function useDomSelection({
       } catch {
         /* cross-origin guard */
       }
-      const targets = getAllPreviewTargetsFromPointer(iframe, clientX, clientY, activeCompPath);
+      const targets = await findPointerTargets(iframe, clientX, clientY);
       const results: DomEditSelection[] = [];
       for (const target of targets) {
         const sel = await buildDomSelectionFromTarget(target, { skipSourceProbe: true });
@@ -287,40 +307,29 @@ export function useDomSelection({
       }
       return results;
     },
-    [activeCompPath, buildDomSelectionFromTarget, captionEditMode, previewIframeRef],
+    [buildDomSelectionFromTarget, captionEditMode, previewIframeRef],
   );
 
   const updateDomEditHoverSelection = useCallback((selection: DomEditSelection | null) => {
-    if (domEditSelectionsTargetSame(domEditHoverSelectionRef.current, selection)) return;
+    const current = domEditHoverSelectionRef.current;
+    const sameHandle = current?.handle === selection?.handle;
+    if (domEditSelectionsTargetSame(current, selection) && sameHandle) return;
     domEditHoverSelectionRef.current = selection;
     setDomEditHoverSelection(selection);
   }, []);
 
-  const buildDomSelectionForTimelineElement = useCallback(
-    // fallow-ignore-next-line complexity
-    async (element: TimelineElement): Promise<DomEditSelection | null> => {
-      const iframe = previewIframeRef.current;
-      let doc: Document | null = null;
-      try {
-        doc = iframe?.contentDocument ?? null;
-      } catch {
-        return null;
-      }
-      if (!doc) return null;
-
-      reapplyPositionEditsAfterSeek(doc);
-
-      const targetElement = findElementForTimelineElement(doc, element, {
-        activeCompositionPath: activeCompPath,
-        compIdToSrc,
-        isMasterView,
-      });
-      return targetElement
-        ? buildDomSelectionFromTarget(targetElement, {
-            preferClipAncestor: false,
-          })
-        : null;
-    },
+  const buildDomSelectionForTimelineElement = useMemo(
+    () =>
+      sharingRunningBuilds(
+        (element, iframe) =>
+          buildTimelineSelection(
+            element,
+            iframe,
+            { activeCompositionPath: activeCompPath, compIdToSrc, isMasterView },
+            buildDomSelectionFromTarget,
+          ),
+        previewIframeRef,
+      ),
     [activeCompPath, buildDomSelectionFromTarget, compIdToSrc, isMasterView, previewIframeRef],
   );
 
@@ -328,6 +337,7 @@ export function useDomSelection({
     async (element: TimelineElement | null) => {
       const seq = ++timelineSelectSeqRef.current;
       if (!element) {
+        void holdScenesOf(previewIframeRef.current, null);
         applyDomSelection(null, { revealPanel: false });
         return;
       }
@@ -344,29 +354,24 @@ export function useDomSelection({
       // and Delete acts on the canvas first — so it removed that, not the clip.
       applyDomSelection(null, { revealPanel: false, announce: false });
     },
-    [applyDomSelection, buildDomSelectionForTimelineElement],
+    [applyDomSelection, buildDomSelectionForTimelineElement, previewIframeRef],
   );
 
   // Forward handle to the group refresher defined below: the single-selection
   // refresher falls back to it when the primary is gone, and a ref keeps that from
   // forcing either callback to be declared in the other's dependency list.
   const refreshDomEditGroupSelectionsFromPreviewRef = useRef<
-    (selections: DomEditSelection[]) => Promise<void>
+    (selections: DomEditSelection[], iframe: HTMLIFrameElement | null) => Promise<void>
   >(async () => {});
 
   const refreshDomEditSelectionFromPreview = useCallback(
     // fallow-ignore-next-line complexity
-    async (selection: DomEditSelection) => {
-      const iframe = previewIframeRef.current;
-      let doc: Document | null = null;
-      try {
-        doc = iframe?.contentDocument ?? null;
-      } catch {
-        return;
-      }
-      if (!doc) return;
-
-      const element = findElementForSelection(doc, selection, activeCompPath);
+    async (selection: DomEditSelection, iframe = previewIframeRef.current) => {
+      const stillSelected = () =>
+        domEditSelectionsTargetSame(domEditSelectionRef.current, selection);
+      if (!stillSelected()) return;
+      const element = await findSelectionElement(iframe, selection, activeCompPath);
+      if (element === undefined || !stillSelected()) return;
       if (!element) {
         // Losing the primary is not losing the selection. When a group is live,
         // re-resolve it and keep whoever still exists rather than wiping the lot.
@@ -376,18 +381,23 @@ export function useDomSelection({
           group: group.length,
         });
         if (group.length > 1) {
-          await refreshDomEditGroupSelectionsFromPreviewRef.current(group);
+          await refreshDomEditGroupSelectionsFromPreviewRef.current(group, iframe);
           return;
         }
         applyDomSelection(null, { revealPanel: false });
         return;
       }
 
-      const nextSelection = await buildDomSelectionFromTarget(element, { previous: selection });
-      if (nextSelection) {
+      const nextSelection = await buildDomSelectionFromTarget(
+        element,
+        { previous: selection },
+        iframe,
+      );
+      if (nextSelection && stillSelected()) {
         applyDomSelection(nextSelection, {
           revealPanel: false,
           preserveGroup: true,
+          announce: false,
         });
       }
     },
@@ -396,24 +406,20 @@ export function useDomSelection({
 
   const refreshDomEditGroupSelectionsFromPreview = useCallback(
     // fallow-ignore-next-line complexity
-    async (selections: DomEditSelection[]) => {
-      const iframe = previewIframeRef.current;
-      let doc: Document | null = null;
-      try {
-        doc = iframe?.contentDocument ?? null;
-      } catch {
-        return;
-      }
-      if (!doc) return;
-
+    async (selections: DomEditSelection[], iframe = previewIframeRef.current) => {
       const nextGroup: DomEditSelection[] = [];
       for (const selection of selections) {
-        const element = findElementForSelection(doc, selection, activeCompPath);
+        const element = await findSelectionElement(iframe, selection, activeCompPath);
+        if (element === undefined) return;
         if (!element) continue;
-        const nextSelection = await buildDomSelectionFromTarget(element, { previous: selection });
+        const nextSelection = await buildDomSelectionFromTarget(
+          element,
+          { previous: selection },
+          iframe,
+        );
         if (nextSelection) nextGroup.push(nextSelection);
       }
-      if (nextGroup.length === 0) return;
+      if (!groupStillLive(domEditGroupSelectionsRef, selections, nextGroup)) return;
 
       const currentSelection = domEditSelectionRef.current;
       const nextSelection =
@@ -462,7 +468,7 @@ export function useDomSelection({
       captionEditMode ||
       domEditSelectionsTargetSame(domEditHoverSelection, domEditSelection) ||
       domEditSelectionInGroup(domEditGroupSelections, domEditHoverSelection) ||
-      !domEditHoverSelection.element.isConnected;
+      !selectionElementLive(domEditHoverSelection);
     if (shouldClear) updateDomEditHoverSelection(null);
   }, [
     captionEditMode,
@@ -484,30 +490,41 @@ export function useDomSelection({
 
   const applyMarqueeSelection = useCallback(
     // fallow-ignore-next-line complexity
-    (selections: DomEditSelection[], additive: boolean) => {
-      logSelect("marquee", { hits: selections.length, additive });
+    (selections: DomEditSelection[], mode: MarqueeSelectionMode) => {
+      logSelect("marquee", { hits: selections.length, mode });
       const current = domEditSelectionRef.current;
       const currentGroup = domEditGroupSelectionsRef.current;
+      const previous = seedDomEditGroupWithSelection(currentGroup, current);
+      const replace = mode === "replace";
       if (selections.length === 0) {
-        const count = seedDomEditGroupWithSelection(currentGroup, current).length;
-        if (!additive) applyDomSelection(null, { revealPanel: false });
-        return { changed: !additive && count > 0, count: additive ? count : 0 };
+        if (replace) applyDomSelection(null, { revealPanel: false });
+        return { changed: replace && previous.length > 0, count: replace ? 0 : previous.length };
       }
       let nextGroup: DomEditSelection[];
-      if (additive) {
-        nextGroup = seedDomEditGroupWithSelection(currentGroup, current);
+      let nextSelection: DomEditSelection | undefined;
+      if (mode === "add") {
+        nextGroup = previous;
         for (const s of selections) {
           if (!domEditSelectionInGroup(nextGroup, s)) nextGroup = [...nextGroup, s];
         }
+        nextSelection = current ?? selections[0];
+      } else if (mode === "subtract") {
+        nextGroup = previous.filter((entry) => !domEditSelectionInGroup(selections, entry));
+        if (nextGroup.length === 0) {
+          applyDomSelection(null, { revealPanel: false });
+          return { changed: previous.length > 0, count: 0 };
+        }
+        // Subtracting the primary re-anchors on the first survivor.
+        nextSelection =
+          current && domEditSelectionInGroup(nextGroup, current) ? current : nextGroup[0];
       } else {
         // Dedupe by target: select-as-unit collapses marquee'd members to one group.
         nextGroup = [];
         for (const s of selections) {
           if (!domEditSelectionInGroup(nextGroup, s)) nextGroup.push(s);
         }
+        nextSelection = selections[0];
       }
-      const nextSelection = additive && current ? current : selections[0];
-      const previous = seedDomEditGroupWithSelection(currentGroup, current);
       const changed =
         previous.length !== nextGroup.length ||
         nextGroup.some((selection) => !domEditSelectionInGroup(previous, selection)) ||
@@ -547,7 +564,6 @@ export function useDomSelection({
     buildDomSelectionForTimelineElement,
     handleTimelineElementSelect,
     refreshDomEditSelectionFromPreview,
-    refreshDomEditGroupSelectionsFromPreview,
     applyMarqueeSelection,
   };
 }

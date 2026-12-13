@@ -1,49 +1,10 @@
-// Browser-side WCAG contrast audit.
-// Loaded as a raw string and injected via page.addScriptTag to avoid
-// esbuild mangling (page.evaluate serializes functions; __name helpers break).
-//
-// Two-phase API — see packages/cli/src/commands/validate.ts's
-// runContrastAudit() for the calling contract:
-//
-//   1. window.__contrastAuditPrepare() walks the DOM for text-bearing
-//      elements, computes each one's foreground paint (CSS `color`, or SVG
-//      `fill` for SVG text — fill and color are independent CSS properties
-//      in SVG), and HIDES that element's own text paint (color/fill set to
-//      transparent). Hiding is layout-neutral — it doesn't reflow anything —
-//      so the caller can screenshot the frame right after with the glyphs
-//      invisible but everything else unchanged. Returns the candidate list
-//      (selector, text, fg, bbox, font metrics).
-//   2. Caller takes ONE screenshot (page.screenshot()) — same number of
-//      screenshots as before, just moved to after prepare() instead of
-//      before it.
-//   3. window.__contrastAuditFinish(imgBase64, time, candidates) restores
-//      the original paint FIRST (so a slow/failed decode can't leave the
-//      page's text stuck invisible), then decodes the screenshot and, for
-//      each candidate, samples the real composited pixels directly INSIDE
-//      its own bounding box for the true background.
-//
-// Why sample inside the box instead of the 4px ring just outside it (the
-// previous approach): the ring is a proximity heuristic that's wrong
-// whenever what's immediately outside the text differs from what's actually
-// behind it — a neighboring panel/component just past the text's edge, a
-// rounded pill/button whose corner falls inside the ring, a
-// backdrop-filter-blurred glass panel sized only a couple pixels larger
-// than the text, or a translucent decoration that only partially overlaps
-// the ring (or sits entirely inside the bbox, never touching the ring at
-// all). Hiding the glyphs and sampling their own box side-steps all of
-// that: it reads the exact pixels that were behind them.
-//
-// window.__contrastAuditRestoreIfPending() is a safety net: if the caller's
-// screenshot or finish() call throws between prepare() and finish(), calling
-// this restores any still-hidden paint so the next sample in the loop
-// doesn't audit a page with stale invisible text. It's a no-op after a
-// normal finish() call.
-//
-// NOTE: this logic (DOM-walk, foreground/paint-hide, background sampling)
-// plus the pure WCAG math (relLum, wcagRatio, median) is duplicated in
-// skills/hyperframes-creative/scripts/contrast-report.mjs — keep in sync.
-// The pure "which rect to sample" decision is also mirrored in
-// contrast-sample.ts (unit-tested there since this file can't import).
+// Browser-side WCAG contrast audit, injected as a raw string so esbuild can't mangle it.
+// __contrastAuditPrepare() hides each text element's own paint (layout-neutral) and returns candidates;
+// the caller takes one screenshot, full frame or clipped to the candidates (collectContrast in checkBrowser.ts);
+// __contrastAuditRestoreIfPending() restores the paint, and contrast-measure.ts reads the shot in Node.
+
+// Sampling inside the box reads the exact pixels behind the glyphs; a ring outside the text misreads
+// neighbouring panels, rounded pills, blurred glass and partial decorations.
 
 /* eslint-disable */
 window.__contrastAuditPrepare = function () {
@@ -55,6 +16,143 @@ window.__contrastAuditPrepare = function () {
   // reflect what's actually rendered on screen.
   function isSvgTextElement(el) {
     return !!el.ownerSVGElement;
+  }
+
+  // Raster-free contrast: a leaf text box whose backdrop is provably one opaque CSS colour needs no
+  // screenshot. Anything this cannot prove (overlays, images, blending, rotation, round corners) returns null.
+  var REPLACED = /^(IMG|VIDEO|CANVAS|IFRAME|OBJECT|EMBED|INPUT|TEXTAREA|SELECT|svg|PICTURE)$/;
+  var paintCache = new Map();
+  function blends(cs) {
+    return (
+      cs.opacity !== "1" ||
+      cs.filter !== "none" ||
+      (cs.backdropFilter || cs.webkitBackdropFilter || "none") !== "none" ||
+      cs.mixBlendMode !== "normal" ||
+      (cs.maskImage || cs.webkitMaskImage || "none") !== "none" ||
+      cs.clipPath !== "none"
+    );
+  }
+  function axisAligned(cs) {
+    var t = cs.transform;
+    if (t === "none") return true;
+    var m = t.match(/^matrix\(([^)]+)\)$/);
+    if (!m) return false;
+    var v = m[1].split(",").map(parseFloat);
+    return v[1] === 0 && v[2] === 0;
+  }
+  function pseudoPaints(el) {
+    return ["::before", "::after"].some(function (pseudo) {
+      var content = getComputedStyle(el, pseudo).content;
+      return content !== "none" && content !== "normal";
+    });
+  }
+  function hasOwnText(el) {
+    for (var n = el.firstChild; n; n = n.nextSibling) {
+      if (n.nodeType === 3 && /\S/.test(n.nodeValue || "")) return true;
+    }
+    return false;
+  }
+  function boxPaints(el, cs) {
+    var bg = parseColor(cs.backgroundColor || "");
+    return (
+      (cs.backgroundImage || "none") !== "none" ||
+      !bg ||
+      bg[3] !== 0 ||
+      ["Top", "Right", "Bottom", "Left"].some(function (side) {
+        return (
+          cs["border" + side + "Style"] !== "none" && parseFloat(cs["border" + side + "Width"]) > 0
+        );
+      }) ||
+      cs.boxShadow !== "none" ||
+      (cs.outlineStyle !== "none" && parseFloat(cs.outlineWidth) > 0) ||
+      pseudoPaints(el)
+    );
+  }
+  // True unless the element provably adds no pixels of its own.
+  function paints(el) {
+    if (paintCache.has(el)) return paintCache.get(el);
+    var cs = getComputedStyle(el);
+    var result =
+      cs.visibility === "hidden" && cs.filter === "none"
+        ? false
+        : REPLACED.test(el.tagName) ||
+          !!el.ownerSVGElement ||
+          hasOwnText(el) ||
+          boxPaints(el, cs) ||
+          blends(cs);
+    paintCache.set(el, result);
+    return result;
+  }
+  function intersects(a, b) {
+    return a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+  }
+  function solidBackdrop(el, rect, cs) {
+    if (el.children.length > 0 || el.ownerSVGElement || cs.textShadow !== "none") return null;
+    if (cs.textDecorationLine !== "none" || boxPaints(el, cs) || !axisAligned(cs)) return null;
+    if ((cs.backdropFilter || cs.webkitBackdropFilter || "none") !== "none") return null;
+    var region = {
+      left: Math.max(0, rect.left),
+      top: Math.max(0, rect.top),
+      right: Math.min(window.innerWidth, rect.right),
+      bottom: Math.min(window.innerHeight, rect.bottom),
+    };
+    if (region.right <= region.left || region.bottom <= region.top) return null;
+    var chain = new Set([el]);
+    var solid = null;
+    for (var a = el.parentElement; a; a = a.parentElement) {
+      chain.add(a);
+      var acs = getComputedStyle(a);
+      if (blends(acs) || !axisAligned(acs) || pseudoPaints(a)) return null;
+      if (a === document.body || a === document.documentElement) {
+        if (!solid) solid = canvasColor(a, acs, region);
+        if (!solid && (a === document.documentElement || boxPaints(a, acs))) return null;
+        continue;
+      }
+      if (solid) {
+        if (acs.overflow !== "visible" && !contains(a.getBoundingClientRect(), acs, region))
+          return null;
+        continue;
+      }
+      var bg =
+        (acs.backgroundImage || "none") === "none" ? parseColor(acs.backgroundColor || "") : null;
+      if (bg && bg[3] === 1) {
+        var radius = ["TopLeft", "TopRight", "BottomRight", "BottomLeft"].some(function (corner) {
+          return parseFloat(acs["border" + corner + "Radius"]) > 0;
+        });
+        if (radius || !contains(a.getBoundingClientRect(), acs, region)) return null;
+        solid = bg;
+        continue;
+      }
+      if (hasOwnText(a) || boxPaints(a, acs)) return null;
+    }
+    if (!solid) return null;
+    var all = document.querySelectorAll("*");
+    for (var i = 0; i < all.length; i++) {
+      var other = all[i];
+      if (chain.has(other) || !intersects(other.getBoundingClientRect(), region)) continue;
+      if (paints(other)) return null;
+    }
+    return [solid[0], solid[1], solid[2]];
+  }
+  // body's background paints the whole canvas unless html has its own (CSS background propagation).
+  function canvasColor(el, cs, region) {
+    var bg =
+      (cs.backgroundImage || "none") === "none" ? parseColor(cs.backgroundColor || "") : null;
+    var html = document.documentElement;
+    var htmlCs = getComputedStyle(html);
+    var htmlBg = parseColor(htmlCs.backgroundColor || "");
+    var htmlPaints = (htmlCs.backgroundImage || "none") !== "none" || !htmlBg || htmlBg[3] !== 0;
+    if (el === html) return bg && bg[3] === 1 ? bg : null;
+    if (!bg || bg[3] !== 1) return null;
+    return htmlPaints && !contains(el.getBoundingClientRect(), cs, region) ? null : bg;
+  }
+  function contains(box, cs, region) {
+    return (
+      box.left + parseFloat(cs.borderLeftWidth) <= region.left &&
+      box.top + parseFloat(cs.borderTopWidth) <= region.top &&
+      box.right - parseFloat(cs.borderRightWidth) >= region.right &&
+      box.bottom - parseFloat(cs.borderBottomWidth) >= region.bottom
+    );
   }
 
   function parseColor(c) {
@@ -85,6 +183,28 @@ window.__contrastAuditPrepare = function () {
     )
       return null;
     return [p[0], p[1], p[2], p[3] != null ? p[3] : 1];
+  }
+
+  // The colours a url(#id) fill paints (gradient stops, through href); [] when it names no gradient.
+  function gradientStops(fill) {
+    var ref = /^url\("?[^"#)]*#([^")]+)"?\)/.exec(fill || "");
+    if (!ref) return null;
+    var grad = document.getElementById(ref[1]);
+    for (var hops = 0; grad && hops < 8; hops++) {
+      if (!/^(linear|radial)Gradient$/.test(grad.localName)) return [];
+      var stops = grad.querySelectorAll(":scope > stop");
+      if (stops.length) return Array.prototype.map.call(stops, stopColor).filter(Boolean);
+      var href = grad.getAttribute("href") || grad.getAttribute("xlink:href") || "";
+      grad = href.charAt(0) === "#" ? document.getElementById(href.slice(1)) : null;
+    }
+    return [];
+  }
+
+  function stopColor(stop) {
+    var stopStyle = getComputedStyle(stop);
+    var color = parseColor(stopStyle.stopColor);
+    if (color) color[3] *= parseFloat(stopStyle.stopOpacity);
+    return color && color[3] > 0.01 ? color : null;
   }
 
   function selectorOf(el) {
@@ -185,7 +305,7 @@ window.__contrastAuditPrepare = function () {
   function isClippedAway(el, rect) {
     if (typeof document.elementFromPoint !== "function") return false;
     if (!hasClipPath(el)) return false;
-    return !paintsAnyProbePoint(el, rect);
+    return !paintsAnyProbePoint(el, rect, true);
   }
 
   function isIntentionallyOccluded(el, rect) {
@@ -194,98 +314,7 @@ window.__contrastAuditPrepare = function () {
     return !paintsAnyProbePoint(el, rect, true);
   }
 
-  var out = [];
-  var restores = [];
-  // Registered BEFORE the walk starts (not after it finishes) and pushed to
-  // incrementally as each element is hidden: if getComputedStyle/
-  // getBoundingClientRect/etc. throws partway through the walk (e.g. on a
-  // detached or otherwise pathological element), everything hidden before
-  // the throw is still reachable for restore instead of leaking hidden
-  // indefinitely.
-  window.__contrastAuditRestores = restores;
-  var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
-  var node;
-  while ((node = walker.nextNode())) {
-    var el = node;
-
-    // Must have a direct text node child
-    var hasText = false;
-    for (var i = 0; i < el.childNodes.length; i++) {
-      if (
-        el.childNodes[i].nodeType === 3 &&
-        (el.childNodes[i].textContent || "").trim().length > 0
-      ) {
-        hasText = true;
-        break;
-      }
-    }
-    if (!hasText) continue;
-
-    // Same decorative opt-out the layout audit honors: text marked (or inside)
-    // data-layout-ignore is set dressing, not copy a viewer must read —
-    // deliberately dim rail labels, ghost typography, texture text.
-    if (el.closest && el.closest("[data-layout-ignore]")) continue;
-
-    // Text that has (nearly) left the canvas — a cursor exiting the frame, an
-    // element parked off-screen — is not readable content, and sampling its
-    // clamped edge reads whatever pixels happen to sit at the border (the
-    // classic false "white-on-white"). Require a minimally-visible on-canvas
-    // intersection before judging contrast; the layout audit separately owns
-    // off-canvas detection as its own finding class.
-    var vis = el.getBoundingClientRect();
-    var onX = Math.min(vis.right, window.innerWidth) - Math.max(vis.left, 0);
-    var onY = Math.min(vis.bottom, window.innerHeight) - Math.max(vis.top, 0);
-    if (onX < 8 || onY < 8) continue;
-
-    var cs = getComputedStyle(el);
-    if (cs.visibility === "hidden" || cs.display === "none") continue;
-    if (parseFloat(cs.opacity) <= 0.01) continue;
-    // Also skip when an ANCESTOR is effectively invisible (opacity≈0 / hidden / display:none).
-    // Karaoke captions keep every word at opacity 1 but toggle the GROUP's opacity per beat,
-    // so an inactive word's OWN opacity is 1 — only an ancestor reveals it's hidden. Without
-    // this, the hidden caption words flood the audit with false ~1:1 contrast warnings.
-    var anc = el.parentElement,
-      ancHidden = false;
-    while (anc && anc !== document.body) {
-      var acs = getComputedStyle(anc);
-      if (
-        acs.visibility === "hidden" ||
-        acs.display === "none" ||
-        parseFloat(acs.opacity) <= 0.01
-      ) {
-        ancHidden = true;
-        break;
-      }
-      anc = anc.parentElement;
-    }
-    if (ancHidden) continue;
-    var rect = el.getBoundingClientRect();
-    if (rect.width < 8 || rect.height < 8) continue;
-    if (rect.right <= 0 || rect.bottom <= 0) continue;
-    if (isClippedAway(el, rect)) continue;
-    // The layout audit's explicit occlusion opt-out means this text is allowed
-    // to sit behind another scene. Skip contrast only while every probe point
-    // is actually covered; the same copy is audited normally when visible.
-    if (isIntentionallyOccluded(el, rect)) continue;
-
-    // For SVG text, `fill` is the paint that's actually rendered; `color` is
-    // frequently just the inherited/initial value and unrelated to what's on
-    // screen. Only trust `fill` when it resolves to a solid color — "none",
-    // "context-fill", and gradient/pattern refs (url(#...)) fall back to
-    // `color` rather than crashing parseColor or reporting a fabricated
-    // black.
-    var isSvgText = isSvgTextElement(el);
-    var fg = isSvgText ? parseColor(cs.fill) || parseColor(cs.color) : parseColor(cs.color);
-    if (!fg) continue;
-    if (fg[3] <= 0.01) continue;
-    var strokeWidth = parseFloat(cs.webkitTextStrokeWidth || "0");
-    var stroke = strokeWidth > 0 ? parseColor(cs.webkitTextStrokeColor || "") : null;
-    if (stroke && stroke[3] <= 0.01) stroke = null;
-
-    var fontSize = parseFloat(cs.fontSize);
-    var fontWeight = Number(cs.fontWeight) || 400;
-    var large = fontSize >= 24 || (fontSize >= 19 && fontWeight >= 700);
-
+  function hideOwnPaint(el, isSvgText, stroke) {
     // Hide this element's OWN text paint so the caller's next screenshot
     // reveals the true pixels behind the glyphs. Layout-neutral: color/fill
     // never affect box geometry. `!important` beats any non-!important rule
@@ -319,7 +348,7 @@ window.__contrastAuditPrepare = function () {
       origStrokeColorPriority = el.style.getPropertyPriority("-webkit-text-stroke-color");
       el.style.setProperty("-webkit-text-stroke-color", "transparent", "important");
     }
-    restores.push({
+    return {
       el: el,
       origTransition: origTransition,
       origTransitionPriority: origTransitionPriority,
@@ -331,20 +360,246 @@ window.__contrastAuditPrepare = function () {
       origStrokeColorPriority: origStrokeColorPriority,
       hasStroke: !!stroke,
       isSvgText: isSvgText,
-    });
+    };
+  }
 
+  function clipsOverflow(value) {
+    return value === "hidden" || value === "clip" || value === "scroll" || value === "auto";
+  }
+
+  function makeRect(left, top, right, bottom) {
+    var width = Math.max(0, right - left);
+    var height = Math.max(0, bottom - top);
+    return {
+      x: left,
+      y: top,
+      left: left,
+      top: top,
+      right: left + width,
+      bottom: top + height,
+      width: width,
+      height: height,
+    };
+  }
+
+  function glyphRectOf(el, isSvgText) {
+    if (!isSvgText && typeof document.createRange === "function") {
+      var left = Infinity,
+        top = Infinity,
+        right = -Infinity,
+        bottom = -Infinity;
+      for (var i = 0; i < el.childNodes.length; i++) {
+        var child = el.childNodes[i];
+        if (child.nodeType !== 3 || !(child.textContent || "").trim()) continue;
+        var range = document.createRange();
+        range.selectNodeContents(child);
+        var rects = range.getClientRects();
+        for (var j = 0; j < rects.length; j++) {
+          var r = rects[j];
+          if (r.width <= 0.5 || r.height <= 0.5) continue;
+          if (r.left < left) left = r.left;
+          if (r.top < top) top = r.top;
+          if (r.right > right) right = r.right;
+          if (r.bottom > bottom) bottom = r.bottom;
+        }
+        range.detach();
+      }
+      if (right > left && bottom > top) return makeRect(left, top, right, bottom);
+    }
+    var box = el.getBoundingClientRect();
+    return makeRect(box.left, box.top, box.right, box.bottom);
+  }
+
+  function cropByOverflow(rect, node, style) {
+    var clipX = clipsOverflow(style.overflowX || style.overflow);
+    var clipY = clipsOverflow(style.overflowY || style.overflow);
+    if (!clipX && !clipY) return rect;
+    var box = node.getBoundingClientRect();
+    return makeRect(
+      clipX ? Math.max(rect.left, box.left) : rect.left,
+      clipY ? Math.max(rect.top, box.top) : rect.top,
+      clipX ? Math.min(rect.right, box.right) : rect.right,
+      clipY ? Math.min(rect.bottom, box.bottom) : rect.bottom,
+    );
+  }
+
+  function establishesFixedContainingBlock(style) {
+    var hasProp = function (value) {
+      return !!value && value !== "none";
+    };
+    if (
+      hasProp(style.transform) ||
+      hasProp(style.translate) ||
+      hasProp(style.rotate) ||
+      hasProp(style.scale) ||
+      hasProp(style.perspective) ||
+      hasProp(style.filter) ||
+      hasProp(style.backdropFilter || style.webkitBackdropFilter)
+    ) {
+      return true;
+    }
+    if (/\b(paint|layout|strict|content)\b/.test(style.contain || "")) return true;
+    if (
+      /\b(transform|translate|rotate|scale|perspective|filter|backdrop-filter)\b/.test(
+        style.willChange || "",
+      )
+    ) {
+      return true;
+    }
+    return style.containerType === "size" || style.containerType === "inline-size";
+  }
+
+  function containingBlockOf(el, style) {
+    var pos = style.position;
+    var anc = el.parentElement;
+    if (pos !== "absolute" && pos !== "fixed") {
+      return anc && anc !== document.body && anc !== document.documentElement ? anc : null;
+    }
+    while (anc && anc !== document.body && anc !== document.documentElement) {
+      var acs = getComputedStyle(anc);
+      if (pos === "absolute" && acs.position !== "static") return anc;
+      if (establishesFixedContainingBlock(acs)) return anc;
+      anc = anc.parentElement;
+    }
+    return null;
+  }
+
+  function cropToContainingOverflow(el, cs, rect) {
+    var cur = el;
+    var curStyle = cs;
+    while (cur) {
+      var cb = containingBlockOf(cur, curStyle);
+      if (!cb) break;
+      var cbStyle = getComputedStyle(cb);
+      rect = cropByOverflow(rect, cb, cbStyle);
+      if (rect.width < 8 || rect.height < 8) return rect;
+      cur = cb;
+      curStyle = cbStyle;
+    }
+    return rect;
+  }
+
+  var out = [];
+  var restores = [];
+  var pending = [];
+  // Registered BEFORE the walk starts (not after it finishes) and pushed to
+  // incrementally as each element is hidden: if getComputedStyle/
+  // getBoundingClientRect/etc. throws partway through the walk (e.g. on a
+  // detached or otherwise pathological element), everything hidden before
+  // the throw is still reachable for restore instead of leaking hidden
+  // indefinitely.
+  window.__contrastAuditRestores = restores;
+  var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+  var node;
+  while ((node = walker.nextNode())) {
+    var el = node;
+
+    // Must have a direct text node child
+    var hasText = false;
+    for (var i = 0; i < el.childNodes.length; i++) {
+      if (
+        el.childNodes[i].nodeType === 3 &&
+        (el.childNodes[i].textContent || "").trim().length > 0
+      ) {
+        hasText = true;
+        break;
+      }
+    }
+    if (!hasText) continue;
+
+    // Same decorative opt-out the layout audit honors: text marked (or inside)
+    // data-layout-ignore is set dressing, not copy a viewer must read —
+    // deliberately dim rail labels, ghost typography, texture text.
+    if (el.closest && el.closest("[data-layout-ignore]")) continue;
+
+    var cs = getComputedStyle(el);
+    if (cs.visibility === "hidden" || cs.display === "none") continue;
+    if (parseFloat(cs.opacity) <= 0.01) continue;
+
+    // Skip when an ancestor is hidden (DOM inheritance applies regardless of containing block).
+    var anc = el.parentElement,
+      ancHidden = false;
+    while (anc && anc !== document.body) {
+      var acs = getComputedStyle(anc);
+      if (
+        acs.visibility === "hidden" ||
+        acs.display === "none" ||
+        parseFloat(acs.opacity) <= 0.01
+      ) {
+        ancHidden = true;
+        break;
+      }
+      anc = anc.parentElement;
+    }
+    if (ancHidden) continue;
+
+    var isSvgText = isSvgTextElement(el);
+    var rawRect = glyphRectOf(el, isSvgText);
+    var rect = makeRect(
+      Math.max(rawRect.left, 0),
+      Math.max(rawRect.top, 0),
+      Math.min(rawRect.right, window.innerWidth),
+      Math.min(rawRect.bottom, window.innerHeight),
+    );
+    rect = cropByOverflow(rect, el, cs);
+    if (rect.width < 8 || rect.height < 8) continue;
+    rect = cropToContainingOverflow(el, cs, rect);
+    if (rect.width < 8 || rect.height < 8) continue;
+    if (isClippedAway(el, rect)) continue;
+    // The layout audit's explicit occlusion opt-out means this text is allowed
+    // to sit behind another scene. Skip contrast only while every probe point
+    // is actually covered; the same copy is audited normally when visible.
+    if (isIntentionallyOccluded(el, rect)) continue;
+
+    // SVG text paints `fill`, not `color`. A gradient fill is judged by its weakest stop; a pattern
+    // or a missing reference has no colour to judge, so the text is skipped.
+    var fgStops = isSvgText ? gradientStops(cs.fill) : null;
+    if (fgStops && !fgStops.length) continue;
+    var fg = fgStops
+      ? fgStops[0]
+      : isSvgText
+        ? parseColor(cs.fill) || parseColor(cs.color)
+        : parseColor(cs.color);
+    if (!fg) continue;
+    if (fg[3] <= 0.01) continue;
+    var strokeWidth = parseFloat(cs.webkitTextStrokeWidth || "0");
+    var stroke = strokeWidth > 0 ? parseColor(cs.webkitTextStrokeColor || "") : null;
+    if (stroke && stroke[3] <= 0.01) stroke = null;
+
+    var fontSize = parseFloat(cs.fontSize);
+    var fontWeight = Number(cs.fontWeight) || 400;
+    var large = fontSize >= 24 || (fontSize >= 19 && fontWeight >= 700);
+
+    // Glyphs sit on this element's own fill. The bounding box also contains
+    // border-radius corners and neighbouring pixels, and those read as the
+    // panel behind a circular avatar. An opaque background with no image is
+    // the fill; pixel sampling stays for transparent text.
+    var ownBg = null;
+    if ((cs.backgroundImage || "none") === "none") {
+      var parsedOwnBg = parseColor(cs.backgroundColor || "");
+      if (parsedOwnBg && parsedOwnBg[3] >= 0.99) ownBg = parsedOwnBg;
+    }
+
+    pending.push([el, isSvgText, stroke]);
     out.push({
       selector: selectorOf(el),
       text: (el.textContent || "").trim().slice(0, 50),
       fg: fg,
+      fgStops: fgStops,
       stroke: stroke,
       fontSize: fontSize,
       fontWeight: fontWeight,
       large: large,
+      ownBg: ownBg,
+      solidBg: ownBg ? null : solidBackdrop(el, rect, cs),
       bbox: { x: rect.x, y: rect.y, w: rect.width, h: rect.height },
     });
   }
 
+  // Hidden only after the walk: a descendant read later would inherit an ancestor's hidden color or stroke.
+  for (var p = 0; p < pending.length; p++) {
+    restores.push(hideOwnPaint(pending[p][0], pending[p][1], pending[p][2]));
+  }
   return out;
 };
 
@@ -375,141 +630,7 @@ function __contrastAuditRestoreAll() {
   window.__contrastAuditRestores = null;
 }
 
-// Safety net for the caller: if the screenshot or finish() call throws
-// between prepare() and finish(), call this to restore any still-hidden
-// paint so the next sample in the loop isn't auditing a page with stale
-// invisible text. No-op if finish() already ran normally.
+// Called right after the screenshot, and again if anything threw before that: a no-op once restored.
 window.__contrastAuditRestoreIfPending = function () {
   __contrastAuditRestoreAll();
-};
-
-window.__contrastAuditFinish = async function (imgBase64, time, candidates) {
-  function relLum(r, g, b) {
-    function ch(v) {
-      var s = v / 255;
-      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
-    }
-    return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(b);
-  }
-
-  function wcagRatio(r1, g1, b1, r2, g2, b2) {
-    var l1 = relLum(r1, g1, b1),
-      l2 = relLum(r2, g2, b2);
-    var hi = l1 > l2 ? l1 : l2,
-      lo = l1 > l2 ? l2 : l1;
-    return (hi + 0.05) / (lo + 0.05);
-  }
-
-  function median(arr) {
-    var s = arr.slice().sort(function (a, b) {
-      return a - b;
-    });
-    return s[Math.floor(s.length / 2)];
-  }
-
-  // Restore original paint first — we already have the screenshot, and we
-  // never want a decode failure below to leave the page's text invisible.
-  __contrastAuditRestoreAll();
-
-  var img = new Image();
-  await new Promise(function (resolve) {
-    img.onload = resolve;
-    img.onerror = function () {
-      resolve();
-    };
-    img.src = "data:image/png;base64," + imgBase64;
-  });
-  if (!img.naturalWidth) return [];
-  var canvas = document.createElement("canvas");
-  canvas.width = img.naturalWidth || 1920;
-  canvas.height = img.naturalHeight || 1080;
-  var ctx = canvas.getContext("2d");
-  if (!ctx) return [];
-  ctx.drawImage(img, 0, 0);
-  var px = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-  var w = canvas.width;
-  var h = canvas.height;
-
-  var out = [];
-  for (var ci = 0; ci < candidates.length; ci++) {
-    var c = candidates[ci];
-    var bbox = c.bbox;
-
-    // Sample the element's OWN box (glyphs are hidden in this screenshot),
-    // inset 1px on each side to dodge anti-aliased edge pixels, clamped to
-    // the canvas. Mirrors contrast-sample.ts's computeSampleRect.
-    var x0 = Math.max(0, Math.round(bbox.x) + 1);
-    var x1 = Math.min(w - 1, Math.round(bbox.x + bbox.w) - 1);
-    var y0 = Math.max(0, Math.round(bbox.y) + 1);
-    var y1 = Math.min(h - 1, Math.round(bbox.y + bbox.h) - 1);
-    if (x1 <= x0 || y1 <= y0) continue;
-
-    // Bounded grid, not a full scan — dense enough to catch a
-    // partially-overlapping decoration without turning a wide caption bar
-    // into thousands of samples. Mirrors contrast-sample.ts's
-    // sampleGridPoints.
-    var stepX = Math.max(1, Math.floor((x1 - x0) / 12));
-    var stepY = Math.max(1, Math.floor((y1 - y0) / 6));
-    var rr = [],
-      gg = [],
-      bb = [],
-      aa = [];
-    for (var y = y0; y <= y1; y += stepY) {
-      for (var x = x0; x <= x1; x += stepX) {
-        var idx = (y * w + x) * 4;
-        rr.push(px[idx]);
-        gg.push(px[idx + 1]);
-        bb.push(px[idx + 2]);
-        aa.push(px[idx + 3]);
-      }
-    }
-    if (rr.length === 0) continue;
-
-    // A transparent sampled backdrop is supplied by the downstream editor,
-    // not this composition. WCAG contrast cannot be inferred until that live
-    // video/image is known, so do not invent an opaque browser default and
-    // hard-fail an otherwise valid alpha overlay.
-    if (median(aa) < 255) continue;
-
-    var bgR = median(rr),
-      bgG = median(gg),
-      bgB = median(bb);
-
-    // Composite foreground alpha over the measured background
-    var fg = c.fg;
-    var compR = Math.round(fg[0] * fg[3] + bgR * (1 - fg[3]));
-    var compG = Math.round(fg[1] * fg[3] + bgG * (1 - fg[3]));
-    var compB = Math.round(fg[2] * fg[3] + bgB * (1 - fg[3]));
-
-    var ratio = +wcagRatio(compR, compG, compB, bgR, bgG, bgB).toFixed(2);
-
-    // A solid text stroke is part of the visible glyph paint. Use whichever
-    // of fill or stroke provides the stronger edge contrast, rather than
-    // failing readable outlined captions based on fill alone.
-    if (c.stroke) {
-      var stroke = c.stroke;
-      var strokeR = Math.round(stroke[0] * stroke[3] + bgR * (1 - stroke[3]));
-      var strokeG = Math.round(stroke[1] * stroke[3] + bgG * (1 - stroke[3]));
-      var strokeB = Math.round(stroke[2] * stroke[3] + bgB * (1 - stroke[3]));
-      var strokeRatio = +wcagRatio(strokeR, strokeG, strokeB, bgR, bgG, bgB).toFixed(2);
-      if (strokeRatio > ratio) {
-        compR = strokeR;
-        compG = strokeG;
-        compB = strokeB;
-        ratio = strokeRatio;
-      }
-    }
-
-    out.push({
-      time: time,
-      selector: c.selector,
-      text: c.text,
-      ratio: ratio,
-      wcagAA: c.large ? ratio >= 3 : ratio >= 4.5,
-      large: c.large,
-      fg: "rgb(" + compR + "," + compG + "," + compB + ")",
-      bg: "rgb(" + bgR + "," + bgG + "," + bgB + ")",
-    });
-  }
-  return out;
 };

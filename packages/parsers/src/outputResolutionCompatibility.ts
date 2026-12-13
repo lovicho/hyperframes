@@ -25,11 +25,7 @@
 
 import { CANVAS_DIMENSIONS, VALID_CANVAS_RESOLUTIONS, type CanvasResolution } from "./types.js";
 
-export type OutputResolutionIssueKind =
-  | "hdr-incompatible"
-  | "aspect-mismatch"
-  | "downsampling"
-  | "non-integer-scale";
+export type OutputResolutionIssueKind = "hdr-incompatible" | "aspect-mismatch";
 
 export interface OutputResolutionCompatibility {
   ok: boolean;
@@ -69,22 +65,31 @@ export function suggestMatchingPreset(
   compositionHeight: number,
   chosen: CanvasResolution,
 ): CanvasResolution | undefined {
-  const aspectMatches: CanvasResolution[] = VALID_CANVAS_RESOLUTIONS.filter((preset) => {
-    const { width, height } = CANVAS_DIMENSIONS[preset];
-    // Integer-safe aspect compare (cross-multiplication), matching the
-    // producer's mismatch check exactly.
-    return width * compositionHeight === height * compositionWidth;
-  });
+  const aspectMatches: CanvasResolution[] = VALID_CANVAS_RESOLUTIONS.filter((preset) =>
+    fitsAspect(CANVAS_DIMENSIONS[preset], compositionWidth, compositionHeight),
+  );
   if (aspectMatches.length === 0) return undefined;
 
-  // Prefer the aspect-matching preset in the same resolution tier as the chosen
-  // one so we don't silently downgrade 4K → HD (or vice versa). Tier is keyed
-  // off the `-4k` suffix rather than long-side pixels: a 4K *square* (2160×2160)
-  // has a shorter long side than 4K landscape (3840), so a pixel-based compare
-  // would fail to recognise `square-4k` as the 4K peer and downgrade to `square`.
-  const chosenIs4k = chosen.endsWith("-4k");
-  const sameTier = aspectMatches.find((preset) => preset.endsWith("-4k") === chosenIs4k);
-  return sameTier ?? aspectMatches[0];
+  // Only the aspect-matching preset in the chosen tier, never another tier: callers apply this
+  // automatically, and a 4K request must not become HD or 480p. Tier is keyed off the suffix
+  // (`-4k`, `-720p`, …) rather than long-side pixels: a 4K *square* (2160×2160) has a shorter long
+  // side than 4K landscape (3840), so a pixel-based compare would miss `square-4k` as the 4K peer.
+  return aspectMatches.find((preset) => tierOf(preset) === tierOf(chosen));
+}
+
+/** `landscape-4k` → `-4k`, `portrait` → `` (1080p). */
+const tierOf = (preset: CanvasResolution) =>
+  preset.includes("-") ? preset.slice(preset.indexOf("-")) : "";
+
+/** Integer-safe aspect compare. A smaller preset may be under a pixel off on its long side (854×480 at 16:9). */
+function fitsAspect(
+  target: { width: number; height: number },
+  compositionWidth: number,
+  compositionHeight: number,
+): boolean {
+  const drift = Math.abs(target.width * compositionHeight - target.height * compositionWidth);
+  if (drift === 0) return true;
+  return target.width < compositionWidth && drift < Math.min(compositionWidth, compositionHeight);
 }
 
 function describeOrientation(width: number, height: number): string {
@@ -153,39 +158,56 @@ export function checkOutputResolutionCompatibility(input: {
     };
   }
 
+  // Chrome lays the page out at composition size and rasterizes it at the preset's, by any scale factor
+  // (1920×1080 to 2560×1440 is 4/3). A larger preset matches the aspect exactly, so it lands on whole pixels.
   const target = CANVAS_DIMENSIONS[outputResolution];
-  // Aspect-ratio compare via cross-multiplication so the equality is integer-
-  // safe. Float division (`target.width / compositionWidth`) loses precision
-  // for non-power-of-2 ratios (e.g. cinema 4K 4096×2160 = 1.8963…) and a
-  // future preset could trip a false-mismatch on otherwise valid input.
-  if (target.width * compositionHeight !== target.height * compositionWidth) {
+  if (!fitsAspect(target, compositionWidth, compositionHeight)) {
     return buildAspectMismatch(compositionWidth, compositionHeight, outputResolution, target);
   }
-
-  // Aspect ratios match → widthRatio === heightRatio. Compute once.
-  const widthRatio = target.width / compositionWidth;
-  if (widthRatio < 1) {
-    return {
-      ok: false,
-      kind: "downsampling",
-      message:
-        `outputResolution ${outputResolution} (${target.width}×${target.height}) ` +
-        `is smaller than the composition (${compositionWidth}×${compositionHeight}). ` +
-        `Downsampling via --resolution is not supported.`,
-    };
-  }
-
-  if (!Number.isInteger(widthRatio)) {
-    return {
-      ok: false,
-      kind: "non-integer-scale",
-      message:
-        `outputResolution ${outputResolution} requires a non-integer ` +
-        `device scale factor (${widthRatio}×) to upsample from ` +
-        `${compositionWidth}×${compositionHeight}. ` +
-        `Pick a preset that's an integer multiple, or rescale the composition.`,
-    };
-  }
-
   return OK;
+}
+
+export type OutputSizeResolution =
+  | { ok: true; outputResolution: CanvasResolution | undefined }
+  | { ok: false; message: string };
+
+/**
+ * The preset a requested pixel size stands for on a composition: none when it is the composition's own size,
+ * else the preset of exactly that size when it has the composition's aspect (2560×1440 on 1920×1080).
+ */
+export function outputResolutionForSize(input: {
+  compositionWidth: number;
+  compositionHeight: number;
+  width: number;
+  height: number;
+}): OutputSizeResolution {
+  const { compositionWidth, compositionHeight, width, height } = input;
+  if (width === compositionWidth && height === compositionHeight) {
+    return { ok: true, outputResolution: undefined };
+  }
+  const composition = `${compositionWidth}×${compositionHeight}`;
+  if (width < compositionWidth || height < compositionHeight) {
+    return {
+      ok: false,
+      message: `${width}×${height} is smaller than the composition (${composition}). Use the composition's size, or a larger preset size of the same aspect.`,
+    };
+  }
+  const preset = VALID_CANVAS_RESOLUTIONS.find(
+    (name) => CANVAS_DIMENSIONS[name].width === width && CANVAS_DIMENSIONS[name].height === height,
+  );
+  if (
+    width * compositionHeight !== height * compositionWidth ||
+    !preset ||
+    !checkOutputResolutionCompatibility({
+      compositionWidth,
+      compositionHeight,
+      outputResolution: preset,
+    }).ok
+  ) {
+    return {
+      ok: false,
+      message: `${width}×${height} is not a preset size with the composition's aspect (${composition}). Use ${composition}, or a preset size of the same aspect (${VALID_CANVAS_RESOLUTIONS.map((name) => `${CANVAS_DIMENSIONS[name].width}×${CANVAS_DIMENSIONS[name].height}`).join(", ")}).`,
+    };
+  }
+  return { ok: true, outputResolution: preset };
 }

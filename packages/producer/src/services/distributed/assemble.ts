@@ -1,3 +1,8 @@
+import {
+  REFERENCE_BACKGROUND_FIELD,
+  referenceBackgroundResult,
+  type ReferenceBackgroundResult,
+} from "@hyperframes/engine";
 /**
  * Activity C of the distributed render pipeline.
  *
@@ -10,56 +15,59 @@
  * decodable). For png-sequence chunks (each chunk is a directory of
  * frames) this is a straight directory merge with global re-numbering.
  *
- * Mux + faststart for mp4 / mov / webm go through the engine's
- * `muxVideoWithAudio` + `applyFaststart` helpers — same path the
- * in-process renderer uses; we just feed concat output rather than
- * streaming-encoder output. (Faststart is a no-op for webm and mov —
- * applyFaststart copies the input verbatim.) Audio length is
- * pad-or-trimmed to `frameCount / fps` via
- * `padOrTrimAudioToVideoFrameCount` so the mux step doesn't introduce
- * sub-millisecond drift at the end of long renders.
+ * Join, audio mux and mp4 faststart run as one ffmpeg pass over the concat
+ * demuxer, so disk holds the chunks plus one output copy. Audio is first
+ * pad-or-trimmed to `frameCount / fps` (frames summed over the chunks) so
+ * the mux adds no drift at the end of long renders.
  *
  * Pure function over local paths. No networking. The caller is responsible
  * for moving `outputPath` to its orchestration-level storage.
  */
 
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
+import { copyFile } from "node:fs/promises";
+import { localContainerInputArgs } from "@hyperframes/parsers/ff-binaries";
+import { basename, dirname, join } from "node:path";
 import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { dirname, join } from "node:path";
-import {
+  appendRateCapArgs,
+  writeVideoConcatList,
   appendRenderProvenanceArgs,
-  applyFaststart,
+  concatListInputArgs,
   describeFfmpegFailure,
+  getEncoderPreset,
   MIXED_AUDIO_FILENAME,
   muxVideoWithAudio,
   resolveConfig,
   runFfmpeg,
+  appendSoftwareEncoderThreadsArg,
 } from "@hyperframes/engine";
+import { publishUnlessCancelled } from "@hyperframes/core/rename-retry";
 import { fpsToFfmpegArg } from "@hyperframes/core";
 import { defaultLogger, type ProducerLogger } from "../../logger.js";
 import { formatExportFrameName } from "../../utils/paths.js";
-import { padOrTrimAudioToVideoFrameCount } from "../render/audioPadTrim.js";
+import {
+  defaultProbeVideoFrameInfo,
+  padOrTrimAudioToVideoFrameCount,
+  type ProbeVideoFrameInfo,
+  runFfprobeJson,
+} from "../render/audioPadTrim.js";
 import { encoderFailureError } from "../render/encoderInterruption.js";
-import type { ChunkSliceJson } from "../render/stages/freezePlan.js";
+import type { ChunkSliceJson, LockedRenderConfig } from "../render/stages/freezePlan.js";
 import { DISTRIBUTED_RENDER_CAPABILITIES, readPlanProtocolV1 } from "./planProtocol.js";
+import { writeStitchedMp4 } from "./mp4Stitch.js";
 import { validatePlanV2MaterializedTarget } from "./planV2.js";
 import type { DistributedFormat } from "./shared.js";
+import { createStagingDir } from "@hyperframes/core/atomic-file";
+import { MixedCaptureModesError } from "../render/perfSummary.js";
+import { removeWorkDir } from "./removeWorkDir.js";
+import { assertChunkCount, isCaptureMode } from "./chunkObjectKeys.js";
 
 /**
  * Result of {@link assemble}. `fileSize` reflects the final file on disk
  * (mp4/mov) or the cumulative byte total of the frame directory
  * (png-sequence).
  */
-export interface AssembleResult {
+export interface AssembleResult extends ReferenceBackgroundResult {
   outputPath: string;
   durationMs: number;
   framesEncoded: number;
@@ -67,7 +75,7 @@ export interface AssembleResult {
 }
 
 /** Shape of the planDir's top-level `plan.json` — only the fields `assemble` needs. */
-interface PlanJsonForAssemble {
+interface PlanJsonForAssemble extends Partial<ReferenceBackgroundResult> {
   protocol?: unknown;
   planHash: string;
   totalFrames: number;
@@ -81,13 +89,31 @@ interface PlanJsonForAssemble {
   };
 }
 
+export type AssembleChunkPaths = readonly (string | readonly string[])[];
+
+type CfrRateControlSource = Partial<
+  Pick<
+    LockedRenderConfig,
+    "quality" | "crf" | "bitrate" | "maxBitrate" | "bufferSize" | "keyframeIntervalFrames"
+  >
+>;
+
+export function cfrRateControlArgs(locked: CfrRateControlSource): string[] {
+  const preset = getEncoderPreset(locked.quality ?? "standard", "mp4");
+  if (locked.crf == null && locked.bitrate) {
+    return ["-preset", preset.preset, "-b:v", locked.bitrate];
+  }
+  return ["-preset", preset.preset, "-crf", String(locked.crf ?? preset.quality)];
+}
+
 /**
  * Assemble the chunk outputs into a single deliverable.
  *
  * @param planDir — absolute path to the planDir produced by `plan()`.
  * @param chunkPaths — ordered chunk outputs, length === `chunks.json` length.
  *   For mp4/mov each entry is a path to an encoded chunk file; for
- *   png-sequence each entry is a path to a directory of frames.
+ *   png-sequence each entry is a path to a directory of frames. An entry
+ *   may instead be the ordered parts of that chunk (see {@link AssembleChunkPaths}).
  * @param audioPath — `<planDir>/<MIXED_AUDIO_FILENAME>` for mux'd formats. Pass `null`
  *   when the composition has no audio (or `assemble` is being called for a
  *   format whose audio is muxed elsewhere). `assemble` always normalizes
@@ -98,7 +124,7 @@ interface PlanJsonForAssemble {
  */
 export async function assemble(
   planDir: string,
-  chunkPaths: readonly string[],
+  chunkOutputs: AssembleChunkPaths,
   audioPath: string | null,
   outputPath: string,
   options?: {
@@ -112,20 +138,184 @@ export async function assemble(
      * duration lands on the requested `frameCount / fps` to ms
      * precision, with no PTS-derived drift). Trade-off: ~2-5x the
      * stitch time for a 60s 1080p clip plus second-generation H.264
-     * quality loss (negligible at `-crf 18` but non-zero). Default
+     * quality loss (at the chunks' own CRF or bitrate, non-zero). Default
      * `false` preserves the existing `-c copy` behavior. mp4 only
      * (libx264); webm / mov pass through unchanged because their
      * stream-copy paths don't exhibit the same avg-frame-rate drift.
      */
     cfr?: boolean;
+    chunkCaptureModes?: readonly (string | null | undefined)[];
+    /** Results from workers that predate the mode field: only the modes that were reported must agree. */
+    allowUnreportedChunkModes?: boolean;
+    /** Each chunk's browser launch mode, checked with `chunkCaptureModes`; a chunk with none is not compared. */
+    chunkLaunchModes?: readonly (string | null | undefined)[];
   },
 ): Promise<AssembleResult> {
   const start = Date.now();
   const log = options?.logger ?? defaultLogger;
-  const abortSignal = options?.abortSignal;
   const cfr = options?.cfr === true;
-  const { ffmpegProcessTimeout } = resolveConfig();
+  assertAssembleMayStart(options, chunkOutputs.length);
 
+  const plan = readAssemblePlan(planDir, chunkOutputs);
+  const chunkPaths = chunkOutputs.flat();
+  if (plan.dimensions.format === "png-sequence") {
+    // ── 2a. png-sequence: merge frame directories with global re-numbering
+    return {
+      ...(await mergePngFrameDirs(chunkPaths, outputPath, plan.totalFrames, audioPath, start, {
+        signal: options?.abortSignal,
+        log,
+      })),
+      ...referenceBackgroundResult(plan[REFERENCE_BACKGROUND_FIELD]),
+    };
+  }
+
+  if (chunksAreStitchedMp4(planDir, cfr)) {
+    const separateAudio = stitchesSeparateAudio(planDir) && audioPath !== null;
+    await assertChunksShareColour(chunkPaths, "mov", options?.abortSignal);
+    await writeStitchedMp4(
+      chunkPaths,
+      outputPath,
+      separateAudio ? audioPath : undefined,
+      options?.abortSignal,
+    );
+    return {
+      ...referenceBackgroundResult(plan[REFERENCE_BACKGROUND_FIELD]),
+      outputPath,
+      durationMs: Date.now() - start,
+      framesEncoded: plan.totalFrames,
+      fileSize: statSync(outputPath).size,
+    };
+  }
+
+  // ── 2b. mp4 / mov / webm: join + audio mux + faststart in one pass ─────
+  const format = plan.dimensions.format;
+  const cfrEncoder = cfr ? readCfrEncoder(planDir, format) : null;
+  if (!existsSync(dirname(outputPath))) {
+    mkdirSync(dirname(outputPath), { recursive: true });
+  }
+  const workDir = createStagingDir(dirname(outputPath), `${basename(outputPath)}.assemble-work-`);
+  const fps = { num: plan.dimensions.fpsNum, den: plan.dimensions.fpsDen };
+  const stageMs: Record<string, number> = {};
+  const ctx: JoinContext = {
+    workDir,
+    format,
+    fps,
+    fpsArg: fpsToFfmpegArg(fps),
+    signal: options?.abortSignal,
+    timeout: resolveConfig().ffmpegProcessTimeout,
+    log,
+    timed: async (stage, run) => {
+      const stageStart = Date.now();
+      const result = await run();
+      stageMs[stage] = Date.now() - stageStart;
+      return result;
+    },
+  };
+
+  try {
+    await assertChunksShareColour(chunkPaths, containerOf(ctx.format), ctx.signal);
+    const videoSources = cfrEncoder ? [await reencodeCfr(ctx, chunkPaths, cfrEncoder)] : chunkPaths;
+    const finalPath = join(workDir, `output.${format}`);
+    const audio = audioPath !== null && existsSync(audioPath) ? audioPath : null;
+    await writeJoined(ctx, videoSources, audio, finalPath);
+    await publishUnlessCancelled(finalPath, outputPath, { signal: ctx.signal });
+    log.info("[assemble] stage timings", {
+      ...stageMs,
+      chunks: chunkPaths.length,
+      totalMs: Date.now() - start,
+    });
+  } finally {
+    removeWorkDir(workDir, log);
+  }
+
+  const fileSize = existsSync(outputPath) ? statSync(outputPath).size : 0;
+  return {
+    ...referenceBackgroundResult(plan[REFERENCE_BACKGROUND_FIELD]),
+    outputPath,
+    durationMs: Date.now() - start,
+    framesEncoded: plan.totalFrames,
+    fileSize,
+  };
+}
+
+/** A cancel comes first, then the chunks' modes; both before any plan or chunk is read. */
+export function assertAssembleMayStart(
+  options:
+    | {
+        abortSignal?: AbortSignal;
+        chunkCaptureModes?: readonly (string | null | undefined)[];
+        allowUnreportedChunkModes?: boolean;
+        chunkLaunchModes?: readonly (string | null | undefined)[];
+        logger?: ProducerLogger;
+      }
+    | undefined,
+  chunkCount: number,
+): void {
+  options?.abortSignal?.throwIfAborted();
+  assertChunksShareCaptureMode(options?.chunkCaptureModes, chunkCount, {
+    allowUnreported: options?.allowUnreportedChunkModes,
+    launchModes: options?.chunkLaunchModes,
+    log: options?.logger,
+  });
+}
+
+/**
+ * Given modes, every chunk has one supported mode and all are the same; no modes are not checked.
+ * Given launch modes too, the chunks that reported one launched in the same mode.
+ */
+export function assertChunksShareCaptureMode(
+  modes: readonly (string | null | undefined)[] | undefined,
+  chunkCount = modes?.length ?? 0,
+  {
+    allowUnreported = false,
+    launchModes,
+    log = defaultLogger,
+  }: {
+    allowUnreported?: boolean;
+    launchModes?: readonly (string | null | undefined)[];
+    log?: Pick<ProducerLogger, "warn">;
+  } = {},
+): void {
+  if (modes === undefined) return;
+  const reported = [...new Set(modes.filter((mode) => typeof mode === "string"))];
+  if (!allowUnreported) {
+    const unsupported = modes.findIndex((mode) => !isCaptureMode(mode));
+    if (modes.length !== chunkCount || unsupported !== -1) {
+      const which =
+        unsupported === -1 ? "" : `; chunk ${unsupported} reported ${modes[unsupported] ?? "none"}`;
+      throw new MixedCaptureModesError(
+        reported,
+        `assemble needs one supported capture mode per chunk: ${modes.length} mode(s) for ${chunkCount} chunks${which}`,
+      );
+    }
+  }
+  if (reported.length > 1) throw new MixedCaptureModesError(reported);
+  if (launchModes) assertReportedLaunchModesAgree(launchModes, chunkCount, log);
+}
+
+function assertReportedLaunchModesAgree(
+  launchModes: readonly (string | null | undefined)[],
+  chunkCount: number,
+  log: Pick<ProducerLogger, "warn">,
+): void {
+  const reported = launchModes.filter((mode) => typeof mode === "string");
+  const unknown = chunkCount - reported.length;
+  if (unknown > 0) {
+    log.warn("[assemble] chunks without a browser launch mode are not compared on it", {
+      unknown,
+      chunks: chunkCount,
+    });
+  }
+  const launched = [...new Set(reported)];
+  if (launched.length > 1) {
+    throw new MixedCaptureModesError(
+      launched,
+      `chunks launched their browsers in different modes: ${launched.join(",")}`,
+    );
+  }
+}
+
+function readAssemblePlan(planDir: string, chunkPaths: AssembleChunkPaths): PlanJsonForAssemble {
   // ── 1. Validate planDir manifest matches chunkPaths shape ──────────────
   const planJsonPath = join(planDir, "plan.json");
   const chunksJsonPath = join(planDir, "meta", "chunks.json");
@@ -139,257 +329,308 @@ export async function assemble(
     throw new Error(`[assemble] planDir missing meta/chunks.json: ${chunksJsonPath}`);
   }
   const chunks = JSON.parse(readFileSync(chunksJsonPath, "utf-8")) as ChunkSliceJson[];
-  if (chunkPaths.length !== chunks.length) {
-    throw new Error(
-      `[assemble] chunkPaths length (${chunkPaths.length}) does not match ` +
-        `chunks.json length (${chunks.length}). Adapters must pass one path ` +
-        `per chunk, ordered by index.`,
-    );
+  assertChunkCount(chunkPaths.length, chunks.length);
+  for (const [index, entry] of chunkPaths.entries()) {
+    if (typeof entry !== "string" && entry.length === 0) {
+      throw new Error(`[assemble] chunk ${index} has an empty list of parts`);
+    }
   }
-  for (const path of chunkPaths) {
+  for (const path of chunkPaths.flat()) {
     if (!existsSync(path)) {
       throw new Error(`[assemble] chunk path does not exist: ${path}`);
     }
   }
 
-  if (plan.dimensions.format === "png-sequence") {
-    // ── 2a. png-sequence: merge frame directories with global re-numbering
-    return mergePngFrameDirs(chunkPaths, outputPath, plan.totalFrames, audioPath, start);
-  }
+  return plan;
+}
 
-  // ── 2b. mp4 / mov / webm: concat-copy then mux + faststart ────────────
-  if (!existsSync(dirname(outputPath))) {
-    mkdirSync(dirname(outputPath), { recursive: true });
-  }
-  const workDir = mkdtempSync(`${outputPath}.assemble-work-`);
+interface JoinContext {
+  workDir: string;
+  format: DistributedFormat;
+  fps: { num: number; den: number };
+  fpsArg: string;
+  signal: AbortSignal | undefined;
+  timeout: number;
+  log: ProducerLogger;
+  timed: <T>(stage: string, run: () => Promise<T>) => Promise<T>;
+}
 
-  try {
-    const concatOutputPath = join(workDir, `concat.${plan.dimensions.format}`);
-    const fpsArg = fpsToFfmpegArg({
-      num: plan.dimensions.fpsNum,
-      den: plan.dimensions.fpsDen,
-    });
+// A one-entry concat list ignores the input-side `-r` (observed `359/12` in the
+// container), so a single file is read directly; every write also sets output `-r`.
+function videoInputArgs(ctx: JoinContext, videoSources: readonly string[]): string[] {
+  return videoSources.length === 1
+    ? [...localContainerInputArgs(containerOf(ctx.format)), "-i", videoSources[0]!]
+    : ["-r", ctx.fpsArg, ...concatListInputArgs(writeVideoConcatList(ctx.workDir, videoSources))];
+}
 
-    // Single-chunk renders bypass the concat demuxer entirely. ffmpeg's
-    // concat demuxer with a one-entry list re-runs as a straight remux of
-    // the single source, and in that path the input-side `-r` flag does
-    // not consistently override the source's PTS-derived r_frame_rate
-    // (observed: `359/12` carrying through to the output container while
-    // the equivalent multi-chunk path produces `30/1` exact). Running a
-    // direct `-c copy` remux with `-r <fps>` as an output flag gives the
-    // muxer the authoritative rate to stamp into the container without
-    // touching the encoded stream. Multi-chunk renders continue through
-    // the concat demuxer where the existing `-r` input flag works.
-    if (chunkPaths.length === 1) {
-      const remuxArgs = ["-i", chunkPaths[0]!, "-c", "copy", "-r", fpsArg];
-      appendRenderProvenanceArgs(remuxArgs, concatOutputPath);
-      remuxArgs.push("-y", concatOutputPath);
-      const remuxResult = await runFfmpeg(remuxArgs, {
-        signal: abortSignal,
-        timeout: ffmpegProcessTimeout,
-      });
-      if (!remuxResult.success) {
-        throw encoderFailureError("[assemble] ffmpeg single-chunk remux failed", {
-          error: describeFfmpegFailure(remuxResult, ffmpegProcessTimeout),
-          failureReason: remuxResult.failureReason,
-        });
-      }
-    } else {
-      // Concat list file — one `file '<path>'` per chunk, in order. ffmpeg's
-      // concat demuxer escapes single quotes via `'\''`; we replicate that
-      // here so chunk paths containing quotes don't break the parser.
-      const concatListPath = join(workDir, "concat-list.txt");
-      const concatBody = chunkPaths
-        .map((path) => `file '${path.replace(/'/g, "'\\''")}'`)
-        .join("\n");
-      writeFileSync(concatListPath, `${concatBody}\n`, "utf-8");
+export function cfrEncodeArgs(
+  inputArgs: string[],
+  encoder: CfrRateControlSource,
+  fpsArg: string,
+): string[] {
+  const args = [
+    ...inputArgs,
+    "-c:v",
+    "libx264",
+    ...cfrRateControlArgs(encoder),
+    "-pix_fmt",
+    "yuv420p",
+    "-fps_mode",
+    "cfr",
+    "-r",
+    fpsArg,
+  ];
+  if (encoder.keyframeIntervalFrames !== undefined)
+    args.push("-g", String(encoder.keyframeIntervalFrames));
+  appendRateCapArgs(args, encoder);
+  appendSoftwareEncoderThreadsArg(args, "libx264");
+  return args;
+}
 
-      // Set the exact input framerate so the concat demuxer doesn't
-      // PTS-average a fractional rational like `360000/12001` instead
-      // of `30/1` into the output container metadata. `-c copy` is
-      // retained; no re-encode.
-      const concatArgs = [
-        "-r",
-        fpsArg,
-        "-f",
-        "concat",
-        "-safe",
-        "0",
-        "-i",
-        concatListPath,
-        "-c",
-        "copy",
-      ];
-      appendRenderProvenanceArgs(concatArgs, concatOutputPath);
-      concatArgs.push("-y", concatOutputPath);
-      const concatResult = await runFfmpeg(concatArgs, {
-        signal: abortSignal,
-        timeout: ffmpegProcessTimeout,
-      });
-      if (!concatResult.success) {
-        throw encoderFailureError("[assemble] ffmpeg concat-copy failed", {
-          error: describeFfmpegFailure(concatResult, ffmpegProcessTimeout),
-          failureReason: concatResult.failureReason,
-        });
-      }
-    }
+// ── 2c. Optional exact-CFR re-encode ──────────────────────────────────
+// Lands the stream-level `avg_frame_rate` (PTS-derived under stream copy)
+// on the requested rational, for consumers that strict-check it.
+async function reencodeCfr(
+  ctx: JoinContext,
+  chunkPaths: readonly string[],
+  encoder: CfrRateControlSource,
+): Promise<string> {
+  const cfrOutputPath = join(ctx.workDir, `cfr.${ctx.format}`);
+  const cfrArgs = cfrEncodeArgs(videoInputArgs(ctx, chunkPaths), encoder, ctx.fpsArg);
+  appendRenderProvenanceArgs(cfrArgs, cfrOutputPath);
+  cfrArgs.push("-y", cfrOutputPath);
+  await ctx.timed("cfrMs", () =>
+    runAssembleFfmpeg(cfrArgs, "cfr re-encode", ctx.signal, ctx.timeout),
+  );
+  ctx.log.info("[assemble] cfr re-encode applied", {
+    format: ctx.format,
+    fpsNum: ctx.fps.num,
+    fpsDen: ctx.fps.den,
+  });
+  return cfrOutputPath;
+}
 
-    // ── 2c. Optional exact-CFR re-encode ──────────────────────────────────
-    // The concat / single-chunk step produces a stream-copy intermediate
-    // whose container `r_frame_rate` is exact but whose stream-level
-    // `avg_frame_rate` stays PTS-derived (concat-copy carries each chunk's
-    // original PTS unmodified). For consumers that strict-check
-    // `avg_frame_rate` or ms-precision duration (broadcast workflows,
-    // frame-accurate compositors, some third-party transcoders), an
-    // opt-in re-encode with `-fps_mode cfr -r <fps>` lands the stream's
-    // avg-frame-rate on the requested rational exactly. Restricted to
-    // mp4 / libx264 — webm and mov go through their own stream-copy
-    // paths that don't exhibit the same avg-frame-rate drift, and h265
-    // mp4 would silently transcode to h264 under the hardcoded
-    // `-c:v libx264` re-encode (a typed throw is preferable to silent
-    // codec loss).
-    let postConcatPath = concatOutputPath;
-    if (cfr) {
-      if (plan.dimensions.format !== "mp4") {
-        throw new Error(
-          `[assemble] cfr=true is only supported for format="mp4" (got ` +
-            `"${plan.dimensions.format}"). Stream-copy paths for webm and mov ` +
-            `already produce exact avg_frame_rate; cfr re-encode is not needed.`,
-        );
-      }
-      // Read `meta/encoder.json` to detect the chunk encoder. The cfr
-      // re-encode hardcodes `-c:v libx264`; pairing it with h265 chunks
-      // would silently transcode them to h264. Throw a typed error so the
-      // caller surfaces the conflict instead of producing a wrong-codec
-      // deliverable.
-      const encoderJsonPath = join(planDir, "meta", "encoder.json");
-      if (!existsSync(encoderJsonPath)) {
-        throw new Error(`[assemble] planDir missing meta/encoder.json: ${encoderJsonPath}`);
-      }
-      const encoderJson = JSON.parse(readFileSync(encoderJsonPath, "utf-8")) as {
-        encoder?: string;
-      };
-      if (encoderJson.encoder === "libx265-software") {
-        throw new Error(
-          `[assemble] cfr=true is not yet supported with codec: "h265". The ` +
-            `cfr re-encode pass uses libx264 and would silently transcode the ` +
-            `h265 chunks. Either disable cfr or render with codec: "h264".`,
-        );
-      }
-      const cfrOutputPath = join(workDir, `cfr.${plan.dimensions.format}`);
-      const cfrArgs = [
-        "-i",
-        concatOutputPath,
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "18",
-        "-pix_fmt",
-        "yuv420p",
-        "-fps_mode",
-        "cfr",
-        "-r",
-        fpsArg,
-      ];
-      appendRenderProvenanceArgs(cfrArgs, cfrOutputPath);
-      cfrArgs.push("-y", cfrOutputPath);
-      const cfrResult = await runFfmpeg(cfrArgs, {
-        signal: abortSignal,
-        timeout: ffmpegProcessTimeout,
-      });
-      if (!cfrResult.success) {
-        throw encoderFailureError("[assemble] ffmpeg cfr re-encode failed", {
-          error: describeFfmpegFailure(cfrResult, ffmpegProcessTimeout),
-          failureReason: cfrResult.failureReason,
-        });
-      }
-      postConcatPath = cfrOutputPath;
-      log.info("[assemble] cfr re-encode applied", {
-        format: plan.dimensions.format,
-        fpsNum: plan.dimensions.fpsNum,
-        fpsDen: plan.dimensions.fpsDen,
-      });
-    }
-
-    // ── 3. Audio: pad-or-trim then mux ────────────────────────────────────
-    let normalizedAudioPath: string | null = null;
-    if (audioPath !== null && existsSync(audioPath)) {
-      const paddedAudioPath = join(workDir, "audio-padded.m4a");
-      const padTrimResult = await padOrTrimAudioToVideoFrameCount({
-        videoPath: postConcatPath,
-        audioPath,
-        outputPath: paddedAudioPath,
-        signal: abortSignal,
-        timeoutMs: ffmpegProcessTimeout,
-      });
-      if (!padTrimResult.success) {
-        throw encoderFailureError("[assemble] audio pad/trim failed", padTrimResult);
-      }
-      normalizedAudioPath = paddedAudioPath;
-      log.info("[assemble] audio normalized for mux", {
-        operation: padTrimResult.operation,
-        targetDurationSeconds: padTrimResult.targetDurationSeconds,
-        sourceDurationSeconds: padTrimResult.sourceDurationSeconds,
-      });
-    }
-
-    // mux + faststart paths mirror `runAssembleStage` for in-process renders
-    // (`render/stages/assembleStage.ts`). We can't call that stage directly
-    // because it operates on a `RenderJob` and emits `updateJobStatus`
-    // payloads — the distributed activity has no job to thread through.
-    const muxOutputPath =
-      normalizedAudioPath !== null
-        ? join(workDir, `mux.${plan.dimensions.format}`)
-        : postConcatPath;
-    if (normalizedAudioPath !== null) {
-      const muxResult = await muxVideoWithAudio(
-        postConcatPath,
-        normalizedAudioPath,
-        muxOutputPath,
-        abortSignal,
-        { audioCodec: "aac", ffmpegProcessTimeout },
-        { num: plan.dimensions.fpsNum, den: plan.dimensions.fpsDen },
-      );
-      if (!muxResult.success) {
-        throw encoderFailureError("[assemble] audio mux failed", muxResult);
-      }
-    }
-
-    // applyFaststart is a no-op for `.mov` (it copies the input to output);
-    // we still call it so the success path produces `outputPath` regardless.
-    const faststartResult = await applyFaststart(
-      muxOutputPath,
-      outputPath,
-      abortSignal,
-      { ffmpegProcessTimeout },
-      {
-        num: plan.dimensions.fpsNum,
-        den: plan.dimensions.fpsDen,
-      },
+// ── 3. Audio pad-or-trim, then one write of the deliverable ──────────
+async function writeJoined(
+  ctx: JoinContext,
+  videoSources: readonly string[],
+  audioPath: string | null,
+  finalPath: string,
+): Promise<void> {
+  if (audioPath === null) {
+    const joinArgs = [...videoInputArgs(ctx, videoSources), "-c", "copy"];
+    if (ctx.format === "mp4") joinArgs.push("-movflags", "+faststart");
+    appendRenderProvenanceArgs(joinArgs, finalPath);
+    joinArgs.push("-r", ctx.fpsArg, "-y", finalPath);
+    await ctx.timed("joinMs", () =>
+      runAssembleFfmpeg(joinArgs, "concat-copy", ctx.signal, ctx.timeout),
     );
-    if (!faststartResult.success) {
-      throw encoderFailureError("[assemble] faststart failed", faststartResult);
-    }
-  } finally {
-    try {
-      rmSync(workDir, { recursive: true, force: true });
-    } catch (err) {
-      log.warn("[assemble] failed to remove work dir", {
-        workDir,
-        error: err instanceof Error ? err.message : String(err),
+    return;
+  }
+  const paddedAudioPath = join(ctx.workDir, "audio-padded.m4a");
+  const padTrimResult = await ctx.timed("audioMs", () =>
+    padOrTrimAudioToVideoFrameCount({
+      videoPath: videoSources[0]!,
+      probeVideoFrameInfo: () => probeJoinedFrameInfo(videoSources, ctx),
+      audioPath,
+      audioContainer: "mov",
+      outputPath: paddedAudioPath,
+      signal: ctx.signal,
+      timeoutMs: ctx.timeout,
+    }),
+  );
+  if (!padTrimResult.success) {
+    throw cancelOrStageFailure(ctx.signal, "[assemble] audio pad/trim failed", padTrimResult);
+  }
+  ctx.log.info("[assemble] audio normalized for mux", {
+    operation: padTrimResult.operation,
+    targetDurationSeconds: padTrimResult.targetDurationSeconds,
+    sourceDurationSeconds: padTrimResult.sourceDurationSeconds,
+  });
+  const muxResult = await ctx.timed("joinMs", () =>
+    muxVideoWithAudio(
+      videoSources[0]!,
+      paddedAudioPath,
+      finalPath,
+      ctx.signal,
+      {
+        audioCodec: "aac",
+        audioContainer: "mov",
+        ffmpegProcessTimeout: ctx.timeout,
+        videoInputArgs: videoInputArgs(ctx, videoSources),
+      },
+      ctx.fps,
+    ),
+  );
+  if (!muxResult.success) {
+    throw cancelOrStageFailure(ctx.signal, "[assemble] audio mux failed", muxResult);
+  }
+}
+
+const COLOUR_FIELDS = ["color_space", "color_transfer", "color_primaries", "color_range"];
+const COLOUR_PROBES_AT_ONCE = 4;
+
+const containerOf = (format: DistributedFormat) => (format === "webm" ? "matroska" : "mov");
+
+/** One chunk's stream colour tags, read through the same local-container boundary as the join. */
+async function chunkColour(path: string, container: "mov" | "matroska", signal?: AbortSignal) {
+  const entries = `stream=${COLOUR_FIELDS.join(",")}`;
+  const args = ["-v", "error", "-select_streams", "v:0", "-show_entries", entries, "-of", "json"];
+  args.push(...localContainerInputArgs(container), "--", path);
+  const probe = await runFfprobeJson<{ streams?: Record<string, string>[] }>(args, signal);
+  const stream = probe.streams?.[0];
+  if (!stream) throw new Error("it has no video stream");
+  return COLOUR_FIELDS.map((field) => stream[field] ?? "unknown").join(",");
+}
+
+type ChunkColour = { colour: string } | { error: unknown };
+
+/** The lowest read chunk that can't be joined: one whose colour can't be read, or that differs from chunk 0's. Chunks
+ * start in order and every started read settles first, so the one reported is the lowest of all. */
+function firstColourProblem(read: readonly (ChunkColour | undefined)[]): Error | null {
+  const first = read[0];
+  for (const [index, chunk] of read.entries()) {
+    if (chunk === undefined) continue;
+    if ("error" in chunk) {
+      const cause = chunk.error instanceof Error ? chunk.error.message : String(chunk.error);
+      return new Error(`[assemble] could not read chunk ${index}'s colour tags: ${cause}`, {
+        cause: chunk.error,
       });
     }
+    if (first && "colour" in first && chunk.colour !== first.colour) {
+      return new Error(
+        `[assemble] chunk ${index} is colour-tagged ${chunk.colour} but chunk 0 is ${first.colour}; ` +
+          "its worker runs another HyperFrames version. Render every chunk with the plan's version.",
+      );
+    }
   }
+  return null;
+}
 
-  const fileSize = existsSync(outputPath) ? statSync(outputPath).size : 0;
-  return {
-    outputPath,
-    durationMs: Date.now() - start,
-    framesEncoded: plan.totalFrames,
-    fileSize,
+/** A join keeps one chunk's colour tags for all, so chunks tagged differently would shift colour at the seam.
+ * Chunks are read in order, a few at a time, and no more start once any finished one proves a problem. */
+async function assertChunksShareColour(
+  chunkPaths: readonly string[],
+  container: "mov" | "matroska",
+  signal?: AbortSignal,
+): Promise<void> {
+  const read: (ChunkColour | undefined)[] = new Array(chunkPaths.length);
+  let next = 0;
+  const reader = async () => {
+    while (next < chunkPaths.length && !firstColourProblem(read)) {
+      signal?.throwIfAborted();
+      const index = next++;
+      read[index] = await chunkColour(chunkPaths[index]!, container, signal).then(
+        (colour) => ({ colour }),
+        (error: unknown) => ({ error }),
+      );
+    }
   };
+  const readers = Math.min(COLOUR_PROBES_AT_ONCE, chunkPaths.length);
+  await Promise.allSettled(Array.from({ length: readers }, reader));
+  signal?.throwIfAborted();
+  const problem = firstColourProblem(read);
+  if (problem) throw problem;
+}
+
+/** What a probe of the joined file would report: the chunks' frames at the plan's rate. */
+async function probeJoinedFrameInfo(
+  videoPaths: readonly string[],
+  ctx: JoinContext,
+): Promise<ProbeVideoFrameInfo> {
+  const settled = await Promise.allSettled(
+    videoPaths.map((path) => defaultProbeVideoFrameInfo(path, ctx.signal, containerOf(ctx.format))),
+  );
+  ctx.signal?.throwIfAborted();
+  const infos = settled.map((probe) => {
+    if (probe.status === "rejected") throw probe.reason;
+    return probe.value;
+  });
+  return {
+    frameCount: infos.reduce((sum, info) => sum + info.frameCount, 0),
+    fpsNum: ctx.fps.num,
+    fpsDen: ctx.fps.den,
+  };
+}
+
+async function runAssembleFfmpeg(
+  args: string[],
+  step: string,
+  signal: AbortSignal | undefined,
+  timeout: number,
+): Promise<void> {
+  const result = await runFfmpeg(args, { signal, timeout });
+  if (!result.success) {
+    throw cancelOrStageFailure(signal, `[assemble] ffmpeg ${step} failed`, {
+      error: describeFfmpegFailure(result, timeout),
+      failureReason: result.failureReason,
+    });
+  }
+}
+
+function cancelOrStageFailure(
+  signal: AbortSignal | undefined,
+  ...failure: Parameters<typeof encoderFailureError>
+): Error {
+  signal?.throwIfAborted();
+  return encoderFailureError(...failure);
+}
+
+/** Mp4 chunks carrying audio, or with it as a separate file, stitch under one index like S3's. */
+export function chunksAreStitchedMp4(planDir: string, cfr: boolean): boolean {
+  const { chunksCarryAudio, separateAudio } = lockedAudio(planDir);
+  if (!chunksCarryAudio && !separateAudio) return false;
+  if (planFormat(planDir) !== "mp4") return false;
+  if (cfr) {
+    throw new Error("[assemble] cfr=true cannot re-encode a plan whose mp4 chunks are stitched");
+  }
+  return true;
+}
+
+export function stitchesSeparateAudio(planDir: string): boolean {
+  return lockedAudio(planDir).separateAudio === true;
+}
+
+function planFormat(planDir: string): DistributedFormat {
+  const plan = JSON.parse(readFileSync(join(planDir, "plan.json"), "utf-8")) as PlanJsonForAssemble;
+  return plan.dimensions.format;
+}
+
+function lockedAudio(
+  planDir: string,
+): Pick<LockedRenderConfig, "chunksCarryAudio" | "separateAudio"> {
+  const encoderJsonPath = join(planDir, "meta", "encoder.json");
+  if (!existsSync(encoderJsonPath)) return {};
+  return JSON.parse(readFileSync(encoderJsonPath, "utf-8")) as LockedRenderConfig;
+}
+
+/**
+ * The cfr re-encode hardcodes `-c:v libx264`: reject non-mp4 formats and h265
+ * chunks (which it would silently transcode) before any ffmpeg runs.
+ */
+function readCfrEncoder(planDir: string, format: DistributedFormat): CfrRateControlSource {
+  if (format !== "mp4") {
+    throw new Error(
+      `[assemble] cfr=true is only supported for format="mp4" (got ` +
+        `"${format}"). Stream-copy paths for webm and mov ` +
+        `already produce exact avg_frame_rate; cfr re-encode is not needed.`,
+    );
+  }
+  const encoderJsonPath = join(planDir, "meta", "encoder.json");
+  if (!existsSync(encoderJsonPath)) {
+    throw new Error(`[assemble] planDir missing meta/encoder.json: ${encoderJsonPath}`);
+  }
+  const encoderJson = JSON.parse(readFileSync(encoderJsonPath, "utf-8")) as CfrRateControlSource & {
+    encoder?: string;
+  };
+  if (encoderJson.encoder === "libx265-software") {
+    throw new Error(
+      `[assemble] cfr=true is not yet supported with codec: "h265". The ` +
+        `cfr re-encode pass uses libx264 and would silently transcode the ` +
+        `h265 chunks. Either disable cfr or render with codec: "h264".`,
+    );
+  }
+  return encoderJson;
 }
 
 /**
@@ -403,16 +644,35 @@ export async function assemble(
  * filename so callers who need to re-mux later (After Effects, Nuke, ffmpeg
  * image2 + audio) can find it.
  */
-function mergePngFrameDirs(
+async function mergePngFrameDirs(
   chunkPaths: readonly string[],
   outputPath: string,
   totalFrames: number,
   audioPath: string | null,
   startTimeMs: number,
-): AssembleResult {
-  if (existsSync(outputPath)) rmSync(outputPath, { recursive: true, force: true });
-  mkdirSync(outputPath, { recursive: true });
+  { signal, log }: { signal: AbortSignal | undefined; log: ProducerLogger },
+): Promise<Omit<AssembleResult, typeof REFERENCE_BACKGROUND_FIELD>> {
+  mkdirSync(dirname(outputPath), { recursive: true });
+  const staging = createStagingDir(dirname(outputPath), `${basename(outputPath)}.assemble-work-`);
+  try {
+    const globalIdx = await copyPngFrames(chunkPaths, staging, audioPath, signal);
+    warnOnFrameCountMismatch(globalIdx, totalFrames);
+    signal?.throwIfAborted();
+    rmSync(outputPath, { recursive: true, force: true });
+    await publishUnlessCancelled(staging, outputPath, { signal });
+    return pngSequenceResult(outputPath, globalIdx, startTimeMs);
+  } finally {
+    removeWorkDir(staging, log);
+  }
+}
 
+/** One frame at a time, so a cancel stops the copy before the output is touched. */
+async function copyPngFrames(
+  chunkPaths: readonly string[],
+  staging: string,
+  audioPath: string | null,
+  signal: AbortSignal | undefined,
+): Promise<number> {
   let globalIdx = 0;
   for (const chunkDir of chunkPaths) {
     if (!statSync(chunkDir).isDirectory()) {
@@ -427,12 +687,22 @@ function mergePngFrameDirs(
       throw new Error(`[assemble] png-sequence chunk has no frames: ${chunkDir}`);
     }
     for (const frame of frames) {
-      const dst = join(outputPath, formatExportFrameName(globalIdx, "png"));
-      cpSync(join(chunkDir, frame), dst);
+      signal?.throwIfAborted();
+      await copyFile(join(chunkDir, frame), join(staging, formatExportFrameName(globalIdx, "png")));
       globalIdx += 1;
     }
   }
 
+  // Pad-or-trim is encoder-side (audio length normalization for muxed
+  // containers); png-sequence has no encoder, so we copy the audio
+  // verbatim. The sidecar matches the in-process png-sequence convention.
+  if (audioPath !== null && existsSync(audioPath)) {
+    await copyFile(audioPath, join(staging, MIXED_AUDIO_FILENAME));
+  }
+  return globalIdx;
+}
+
+function warnOnFrameCountMismatch(globalIdx: number, totalFrames: number): void {
   if (globalIdx !== totalFrames) {
     // Don't throw — surface as a warning. Some compositions report total
     // frame count via the duration math (`ceil(duration * fps)`) but the
@@ -444,15 +714,13 @@ function mergePngFrameDirs(
         `plan.totalFrames=${totalFrames}. Using on-disk count.`,
     );
   }
+}
 
-  // Pad-or-trim is encoder-side (audio length normalization for muxed
-  // containers); png-sequence has no encoder, so we copy the audio
-  // verbatim. The sidecar matches the in-process png-sequence convention.
-  if (audioPath !== null && existsSync(audioPath)) {
-    const sidecar = join(outputPath, MIXED_AUDIO_FILENAME);
-    cpSync(audioPath, sidecar);
-  }
-
+function pngSequenceResult(
+  outputPath: string,
+  globalIdx: number,
+  startTimeMs: number,
+): Omit<AssembleResult, typeof REFERENCE_BACKGROUND_FIELD> {
   let fileSize = 0;
   for (const name of readdirSync(outputPath)) {
     try {

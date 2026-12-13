@@ -4,6 +4,7 @@ import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { dragCases } from "./drags.mjs";
+import { packByTime } from "../../packByTime.mjs";
 
 export const COMPOSITION = { width: 1920, height: 1080 };
 /** Frame-aligned at 30 fps, inside every tween, so preview and producer sample the same instant. */
@@ -27,13 +28,16 @@ export function localAsset(url) {
 
 // Studio has corner handles only (ResizeHandle is nw|ne|sw|se); its edge strips crop, so there is no edge resize.
 const GESTURES = ["move", "resize", "rotate", "crop", "nudge"];
+// Trimmed from 2061 cases: across 444 historical result snapshots, zoom 200, the pct and center placements and most nested
+// keyframed cases never failed where a kept case with the same gesture, GSAP mode and playhead did not. Drag paths and
+// sequences still cover pct, center and zoom 200.
 const AXES = {
   // idle: GSAP loaded and a paused timeline tweens another element; the target itself is plain CSS.
   gsap: ["none", "idle", "tween", "hold"],
-  placement: ["px", "pct", "center", "xpercent"],
+  placement: ["px", "xpercent"],
   rotation: [0, 30],
   nesting: ["root", "nested"],
-  zoom: [50, 100, 200],
+  zoom: [50, 100],
 };
 
 // Timelines with keyframes at `times` (0, 2 and 3 s unless set) on the property each animates; `css` is it in CSS.
@@ -105,21 +109,46 @@ function keyframedCases() {
     nesting: AXES.nesting,
     zoom: AXES.zoom,
     gesture: GESTURES,
-  }).flatMap((c) => {
-    const times = KEYFRAMED[c.gsap].times ?? KEY_TIMES;
-    return playheadsFor(times).map((at) => ({
-      id: `${caseId(c)}-${at}`,
-      ...c,
-      at,
-      playhead: AT[at],
-      keys: {
-        times: times.filter((t) => t !== AT[at]),
-        props: KEYFRAMED[c.gsap].props,
-        css: KEYFRAMED[c.gsap].css,
-        render: times.at(-1),
-      },
-    }));
-  });
+  })
+    .flatMap((c) => {
+      const times = KEYFRAMED[c.gsap].times ?? KEY_TIMES;
+      return playheadsFor(times).map((at) => ({
+        id: `${caseId(c)}-${at}`,
+        ...c,
+        at,
+        playhead: AT[at],
+        keys: {
+          times: times.filter((t) => t !== AT[at]),
+          props: KEYFRAMED[c.gsap].props,
+          css: KEYFRAMED[c.gsap].css,
+          render: times.at(-1),
+        },
+      }));
+    })
+    .filter((c) => c.nesting === "root" || NESTED_KEYFRAMED(c));
+}
+
+// Nested keyframed cases are kept only for a resize on a keyframe at zoom 100 without rotation, so the PR slice
+// still catches the nested resize regression two historical gate runs failed on (resize-scale-px-r0-nested-z100-on).
+const NESTED_KEYFRAMED = (c) =>
+  c.gesture === "resize" && c.at === "on" && c.zoom === 100 && c.rotation === 0;
+
+// A resize of a target that starts cropped: its crop must follow the box, also on a content-box target whose padding
+// the box includes.
+const CROP = "inset(10px 20px 10px 20px)";
+function cropCases() {
+  const c = {
+    gesture: "resize",
+    gsap: "none",
+    placement: "px",
+    rotation: 0,
+    nesting: "root",
+    zoom: 100,
+  };
+  return [
+    { id: `${caseId(c)}-cropped`, ...c, other: false, crop: CROP },
+    { id: `${caseId(c)}-cropped-padded`, ...c, other: false, crop: CROP, padded: true },
+  ];
 }
 
 const product = (axes) =>
@@ -130,7 +159,19 @@ const product = (axes) =>
 const caseId = (c) =>
   [c.gesture, c.gsap, c.placement, `r${c.rotation}`, c.nesting, `z${c.zoom}`].join("-");
 
-/** `pr` is a smaller slice for CI; `keyframes` is the GSAP-animated set alone, which `full` also runs. */
+/**
+ * `pr` is the pull request slice: zoom 100 and no rotation in both nestings, plus the 11 plain root zoom-50 cases
+ * (core gestures + drag paths) so zoom-50 picks and preview chrome layout changes are caught before the merge queue.
+ * The merge queue runs `full`. `keyframes` is the GSAP-animated set alone, which `full` also runs.
+ */
+const inPrSlice = (c) =>
+  (c.zoom === 100 && c.rotation === 0) ||
+  (c.zoom === 50 &&
+    c.rotation === 0 &&
+    c.nesting === "root" &&
+    c.placement === "px" &&
+    c.gsap === "none");
+
 export function buildGrid(kind = "full") {
   if (kind === "keyframes") return keyframedCases();
   return (
@@ -138,8 +179,8 @@ export function buildGrid(kind = "full") {
       // xPercent only exists through GSAP on the target itself.
       .filter((c) => c.placement !== "xpercent" || !["none", "idle"].includes(c.gsap))
       .map((c) => ({ id: caseId(c), ...c, other: c.gsap === "idle" }))
-      .concat(dragCases(), keyframedCases())
-      .filter((c) => kind !== "pr" || (c.zoom === 100 && c.nesting === "root"))
+      .concat(dragCases(), keyframedCases(), cropCases())
+      .filter((c) => kind !== "pr" || inPrSlice(c))
   );
 }
 
@@ -160,6 +201,7 @@ const OTHER_PLACEMENT_CSS = {
 };
 
 const TEXT = "Edit accuracy bench";
+const cropStyle = (spec) => (spec.crop ? ` style="clip-path: ${spec.crop}"` : "");
 const targetText = (spec) => (spec.text ? TEXT : "");
 
 function targetCss(spec) {
@@ -169,7 +211,8 @@ function targetCss(spec) {
     : "";
   // White text reads as full coverage in the render's luminance box, so it leaves that metric alone.
   const text = spec.text ? " color: #ffffff; font: 28px/1.2 sans-serif;" : "";
-  return `#target { position: absolute; ${PLACEMENT_CSS[spec.placement]} width: ${TARGET.width}px; height: ${TARGET.height}px; background: ${TARGET.color};${rotate}${text} }${other}`;
+  const padded = spec.padded ? " box-sizing: content-box; padding: 12px;" : "";
+  return `#target { position: absolute; ${PLACEMENT_CSS[spec.placement]} width: ${TARGET.width}px; height: ${TARGET.height}px; background: ${TARGET.color};${rotate}${text}${padded} }${other}`;
 }
 
 // fallow-ignore-next-line complexity
@@ -205,7 +248,7 @@ function rootHtml(spec) {
   const nested = spec.nesting === "nested";
   const body = nested
     ? `<div id="scene-sub" data-composition-id="sub" data-composition-src="compositions/sub.html" data-start="0" data-duration="4" data-track-index="1" style="position: absolute; left: ${NESTED_HOST.left}px; top: ${NESTED_HOST.top}px; width: ${NESTED_HOST.width}px; height: ${NESTED_HOST.height}px; overflow: hidden"></div>`
-    : `<div id="target" class="clip" data-start="0" data-duration="4" data-track-index="1">${targetText(spec)}</div>${spec.other ? `\n      <div id="other" class="clip" data-start="0" data-duration="4" data-track-index="2"></div>` : ""}`;
+    : `<div id="target"${cropStyle(spec)} class="clip" data-start="0" data-duration="4" data-track-index="1">${targetText(spec)}</div>${spec.other ? `\n      <div id="other" class="clip" data-start="0" data-duration="4" data-track-index="2"></div>` : ""}`;
   const script = spec.gsap === "none" ? "" : timelineScript("main", nested ? [] : gsapLines(spec));
   return `<!doctype html>
 <html lang="en">
@@ -231,7 +274,7 @@ function subHtml(spec) {
   const script = spec.gsap === "none" ? "" : timelineScript("sub", gsapLines(spec));
   return `<template id="sub-template">
   <div id="sub" data-composition-id="sub" data-width="${NESTED_HOST.width}" data-height="${NESTED_HOST.height}">
-    <div id="target">${targetText(spec)}</div>${spec.other ? `\n    <div id="other"></div>` : ""}
+    <div id="target"${cropStyle(spec)}>${targetText(spec)}</div>${spec.other ? `\n    <div id="other"></div>` : ""}
     <style>
       #sub { position: relative; width: ${NESTED_HOST.width}px; height: ${NESTED_HOST.height}px; background: ${BACKGROUND}; overflow: hidden; }
       ${targetCss(spec)}
@@ -240,6 +283,20 @@ function subHtml(spec) {
   </div>
 </template>
 `;
+}
+
+const TIMINGS = require("./timings.json");
+
+/** A case's usual seconds on a healthy runner (timings.json); an untimed case counts as the slowest. */
+export const expectedSeconds = (c, timings = TIMINGS) =>
+  timings[c.id] ?? Math.max(0, ...Object.values(timings));
+
+/**
+ * Shard `shard` of `shards`, packed longest first by each case's measured seconds (timings.json, from timings.mjs) so
+ * the shards finish together; a case with no timing counts as the slowest. Returned longest first.
+ */
+export function shardCases(cases, shard, shards, timings = TIMINGS) {
+  return packByTime(cases, shard, shards, (c) => expectedSeconds(c, timings));
 }
 
 /** Writes the case's project into `dir` and returns the files a gesture may rewrite. */

@@ -11,10 +11,15 @@ import {
   mediaTimeWindow,
   mediaWindowsOverlap,
 } from "../utils";
-import { validateColorGradingContract } from "@hyperframes/parsers/color-grading-contract";
+import {
+  COLOR_GRADING_SOURCE_TAGS,
+  COLOR_GROUP_TAG,
+  validateColorGradingContract,
+} from "@hyperframes/parsers/color-grading-contract";
 import { extractMediaSrcMutations } from "@hyperframes/parsers/composition";
-import { parseHTML } from "linkedom";
+import { parseHTML } from "@hyperframes/parsers/linkedom";
 import { findLinkedClipFindings } from "./linkedClips";
+import { findUnreadableAudioAttributeFindings } from "./audioAttributes";
 
 /**
  * Does the GSAP call that names `#id` also set `volume` in the same call?
@@ -61,6 +66,7 @@ const IMAGE_SRC_EXT = new Set([
   "heif",
   "tiff",
   "ico",
+  "avif",
 ]);
 const VIDEO_SRC_EXT = new Set([
   "mp4",
@@ -75,7 +81,7 @@ const VIDEO_SRC_EXT = new Set([
   "mpeg",
 ]);
 
-const AUDIO_SRC_EXT = new Set(["mp3", "wav", "aac", "flac", "opus", "aiff", "wma"]);
+const AUDIO_SRC_EXT = new Set(["mp3", "wav", "aac", "flac", "opus", "aiff", "wma", "m4a"]);
 
 type SrcKind = "image" | "video" | "audio";
 
@@ -160,7 +166,7 @@ function findNestedMediaStartBasisFindings(ctx: LintContext): HyperframeLintFind
       severity: "warning",
       message: `<${tag.name}${elementId ? ` id="${elementId}"` : ""}> has data-start="${rawStart}" inside a sub-composition. Nested media timing is local to its composition by default; a nonzero value can be confused with a legacy root-global timestamp.`,
       elementId,
-      fixHint: `Keep data-start="${rawStart}" if it is composition-local. If this is a legacy root-global timestamp, add data-hf-media-start-basis="global"; otherwise convert it to local time by subtracting the host start.`,
+      fixHint: `Add data-hf-media-start-basis="local" to mark data-start="${rawStart}" as composition-local and clear this warning, or add data-hf-media-start-basis="global" if it is a legacy root-global timestamp.`,
       snippet: truncateSnippet(tag.raw),
     });
   }
@@ -230,7 +236,9 @@ function findImperativeMediaControlFindings(ctx: LintContext): HyperframeLintFin
 
   if (mediaTags.length === 0 || ctx.scripts.length === 0) return findings;
 
+  const imperativeHint = /\b(?:play|pause|currentTime|muted)\b/;
   for (const script of ctx.scripts) {
+    if (!imperativeHint.test(script.content)) continue;
     const code = stripJsCode(script.content);
     const mediaVars = new Map<string, string | undefined>();
     const assignmentPatterns = [
@@ -381,10 +389,13 @@ function findImperativeMediaControlFindings(ctx: LintContext): HyperframeLintFin
 }
 
 function findRuntimeMediaSrcMutationFindings(ctx: LintContext): HyperframeLintFinding[] {
-  const { document } = parseHTML(ctx.source);
+  let document: Document | null = null;
   const findings: HyperframeLintFinding[] = [];
   for (const script of ctx.scripts) {
-    for (const mutation of extractMediaSrcMutations(script.content)) {
+    const mutations = extractMediaSrcMutations(script.content);
+    if (mutations.length === 0) continue;
+    document ??= parseHTML(ctx.source).document;
+    for (const mutation of mutations) {
       let targets: Element[];
       try {
         const id = /^#[A-Za-z_][\w-]*$/.test(mutation.selector) ? mutation.selector.slice(1) : null;
@@ -418,6 +429,66 @@ function findRuntimeMediaSrcMutationFindings(ctx: LintContext): HyperframeLintFi
     }
   }
   return findings;
+}
+
+// HTML5 void elements cannot contain children, so they can never be a parent
+// of a nested <video>. Skipping them avoids false positives where the linter
+// looks for `</img>` and never finds it.
+const VOID_ELEMENTS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "source",
+  "track",
+  "wbr",
+]);
+
+const literalCloseTag = (name: string) => new RegExp(`</${escapeRegExp(name)}>`, "gi");
+
+function innermostTimedWrapper(
+  source: string,
+  tags: OpenTag[],
+  media: OpenTag,
+): { name: string; id?: string; start: string; duration: string | null } | null {
+  let found: ReturnType<typeof innermostTimedWrapper> = null;
+  for (const parent of tags) {
+    if (parent.index >= media.index) break;
+    if (parent.name === "video" || parent.name === "audio" || VOID_ELEMENTS.has(parent.name))
+      continue;
+    // The composition root uses data-start as a playback anchor, not as a clip timer
+    if (readDecodedAttr(parent.raw, "data-composition-id")) continue;
+    const start = readAttr(parent.raw, "data-start");
+    if (!start) continue;
+    const events: Array<[at: number, delta: 1 | -1]> = [
+      ...tags
+        .filter((t) => t.name === parent.name && t.index > parent.index && t.index < media.index)
+        .map((t): [number, 1] => [t.index, 1]),
+      ...[
+        ...source.substring(parent.index, media.index).matchAll(literalCloseTag(parent.name)),
+      ].map((m): [number, -1] => [parent.index + m.index, -1]),
+    ];
+    let depth = 1;
+    for (const [, delta] of events.sort((x, y) => x[0] - y[0])) {
+      depth += delta;
+      if (depth === 0) break;
+    }
+    if (depth > 0) {
+      found = {
+        name: parent.name,
+        id: readAttr(parent.raw, "id") || undefined,
+        start,
+        duration: readAttr(parent.raw, "data-duration"),
+      };
+    }
+  }
+  return found;
 }
 
 export const mediaRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = [
@@ -465,7 +536,7 @@ export const mediaRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = 
       findings.push({
         code: "duplicate_media_discovery_risk",
         severity: "warning",
-        message: `Detected ${count} matching ${tagName} entries with the same source/start/duration.`,
+        message: `Detected ${count} matching ${tagName} entries with the same source/start/duration (src="${src}", data-start="${dataStart}", data-duration="${dataDuration}").`,
         fixHint: "Avoid duplicated media nodes that can be discovered twice during compilation.",
         snippet: truncateSnippet(
           `${tagName} src=${src} data-start=${dataStart} data-duration=${dataDuration}`,
@@ -494,11 +565,14 @@ export const mediaRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = 
           snippet: truncateSnippet(tag.raw),
         });
       };
-      if (tag.name !== "video" && tag.name !== "img") {
+      if (
+        tag.name !== COLOR_GROUP_TAG &&
+        !(COLOR_GRADING_SOURCE_TAGS as readonly string[]).includes(tag.name)
+      ) {
         report(
           "color_grading_non_media",
-          `data-color-grading on <${tag.name}> has no effect. The shader runtime only grades real <video> and <img> elements.`,
-          "Move the grading attribute to the real <video> or <img> media element. Do not attach it to a wrapper or CSS background.",
+          `data-color-grading on <${tag.name}> has no effect. The shader runtime only grades real <video>, <img> and <canvas> elements.`,
+          "Move the grading attribute to the real <video>, <img> or <canvas> element. Do not attach it to a wrapper or CSS background.",
         );
         continue;
       }
@@ -567,59 +641,20 @@ export const mediaRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = 
   // video_nested_in_timed_element
   ({ source, tags }) => {
     const findings: HyperframeLintFinding[] = [];
-    // HTML5 void elements cannot contain children, so they can never be a
-    // parent of a nested <video>. Skipping them avoids false positives where
-    // the linter looks for `</img>` and never finds it.
-    const voidElements = new Set([
-      "area",
-      "base",
-      "br",
-      "col",
-      "embed",
-      "hr",
-      "img",
-      "input",
-      "link",
-      "meta",
-      "source",
-      "track",
-      "wbr",
-    ]);
-    const timedTagPositions: Array<{ name: string; start: number; id?: string }> = [];
-    for (const tag of tags) {
-      if (tag.name === "video" || tag.name === "audio") continue;
-      if (voidElements.has(tag.name)) continue;
-      // Skip the composition root — it uses data-start as a playback anchor, not as a clip timer
-      if (readDecodedAttr(tag.raw, "data-composition-id")) continue;
-      if (readAttr(tag.raw, "data-start")) {
-        timedTagPositions.push({
-          name: tag.name,
-          start: tag.index,
-          id: readAttr(tag.raw, "id") || undefined,
-        });
-      }
-    }
     for (const tag of tags) {
       if (tag.name !== "video") continue;
       if (!readAttr(tag.raw, "data-start")) continue;
-      for (const parent of timedTagPositions) {
-        if (parent.start < tag.index) {
-          const parentClosePattern = new RegExp(`</${parent.name}>`, "gi");
-          const between = source.substring(parent.start, tag.index);
-          if (!parentClosePattern.test(between)) {
-            findings.push({
-              code: "video_nested_in_timed_element",
-              severity: "error",
-              message: `<video> with data-start is nested inside <${parent.name}${parent.id ? ` id="${parent.id}"` : ""}> which also has data-start. The frame extractor resolves the video's start from its own data-start without the wrapper's offset, while visibility uses the wrapper's window, so the two disagree: the clip shows the wrong source frames and then disappears partway through its slot.`,
-              elementId: readAttr(tag.raw, "id") || undefined,
-              fixHint:
-                "Time the wrapper OR the video, never both: remove data-start from the wrapper (use it as a non-timed visual container), or move the <video> up to be a direct child of the stage.",
-              snippet: truncateSnippet(tag.raw),
-            });
-            break;
-          }
-        }
-      }
+      const parent = innermostTimedWrapper(source, tags, tag);
+      if (!parent) continue;
+      findings.push({
+        code: "video_nested_in_timed_element",
+        severity: "error",
+        message: `<video> with data-start is nested inside <${parent.name}${parent.id ? ` id="${parent.id}"` : ""}> which also has data-start. The frame extractor resolves the video's start from its own data-start without the wrapper's offset, while visibility uses the wrapper's window, so the two disagree: the clip shows the wrong source frames and then disappears partway through its slot.`,
+        elementId: readAttr(tag.raw, "id") || undefined,
+        fixHint:
+          "A <video> takes no timing from its wrapper: time the <video> and leave the wrapper untimed (remove its data-start; it only places or animates), or move the <video> up to be a direct child of the stage.",
+        snippet: truncateSnippet(tag.raw),
+      });
     }
     return findings;
   },
@@ -674,13 +709,18 @@ export const mediaRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = 
   // base64_media_prohibited
   ({ source }) => {
     const findings: HyperframeLintFinding[] = [];
-    const base64MediaRe =
-      /src\s*=\s*["'](data:(?:audio|video)\/[^;]+;base64,([A-Za-z0-9+/=]{20,}))["']/gi;
+    const base64MediaSrcRe = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+    const base64MediaValueRe = /^data:(?:audio|video)\/[^,]*?;base64,([A-Za-z0-9+/=\t\n\f\r ]*)$/i;
     let b64Match: RegExpExecArray | null;
-    while ((b64Match = base64MediaRe.exec(source)) !== null) {
-      const sample = (b64Match[2] || "").slice(0, 200);
+    while ((b64Match = base64MediaSrcRe.exec(source)) !== null) {
+      const src = b64Match[1] ?? b64Match[2] ?? "";
+      const dataMatch = base64MediaValueRe.exec(src);
+      if (!dataMatch) continue;
+      const payload = (dataMatch[1] ?? "").replace(/[\t\n\f\r ]/g, "");
+      if (payload.length < 20) continue;
+      const sample = payload.slice(0, 200);
       const uniqueChars = new Set(sample.replace(/[A-Za-z0-9+/=]/g, (c) => c)).size;
-      const dataSize = Math.round(((b64Match[2] || "").length * 3) / 4);
+      const dataSize = Math.round((payload.length * 3) / 4);
       const isSuspicious = uniqueChars < 15 || (dataSize > 1000 && dataSize < 50000);
       findings.push({
         code: "base64_media_prohibited",
@@ -688,14 +728,14 @@ export const mediaRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = 
         message: `Inline base64 audio/video detected (${(dataSize / 1024).toFixed(0)} KB)${isSuspicious ? ", likely fabricated data" : ""}. Base64 media is prohibited: it bloats file size and breaks rendering.`,
         fixHint:
           "Use a relative path (assets/music.mp3) or HTTPS URL for the audio/video src. Never embed media as base64.",
-        snippet: truncateSnippet((b64Match[1] ?? "").slice(0, 80) + "..."),
+        snippet: truncateSnippet(src.slice(0, 80) + "..."),
       });
     }
     return findings;
   },
 
   // media_missing_data_start + media_missing_id + media_missing_src + media_preload_none
-  ({ tags }) => {
+  ({ source, tags }) => {
     const findings: HyperframeLintFinding[] = [];
     for (const tag of tags) {
       if (tag.name !== "video" && tag.name !== "audio") continue;
@@ -703,12 +743,15 @@ export const mediaRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = 
       const hasId = readAttr(tag.raw, "id");
       const hasSrc = mediaHasResolvableSrc(tag, tags);
       if (hasSrc && !hasDataStart) {
+        const wrapper = tag.name === "video" ? innermostTimedWrapper(source, tags, tag) : null;
         findings.push({
           code: "media_missing_data_start",
           severity: "error",
           message: `<${tag.name}${hasId ? ` id="${hasId}"` : ""}> has src but no data-start. HyperFrames cannot own playback for untimed media, so preview and render behavior can diverge.`,
           elementId: hasId || undefined,
-          fixHint: `Add data-start="0" (or the intended start time) and data-duration if the clip should stop before the source ends.`,
+          fixHint: wrapper
+            ? `This <${tag.name}> sits inside the timed <${wrapper.name}${wrapper.id ? ` id="${wrapper.id}"` : ""}> (data-start="${wrapper.start}") and takes no timing from it, so without its own data-start it plays from composition time 0, and a data-start on it would clash with the wrapper's. Move the <${tag.name}> out as a direct child of the stage and give it that wrapper's data-start="${wrapper.start}"${wrapper.duration ? ` and data-duration="${wrapper.duration}"` : ""}.`
+            : `Add data-start="0" (or the intended start time) and data-duration if the clip should stop before the source ends.`,
           snippet: truncateSnippet(tag.raw),
         });
       }
@@ -803,7 +846,8 @@ export const mediaRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = 
       const source = { id: readAttr(tag.raw, "id") || undefined, raw: tag.raw };
       if (tag.name === "video") {
         if (isAudibleVideoTag(tag.raw)) videos.push([src, source]);
-      } else if (tag.name === "audio") {
+      } else if (tag.name === "audio" && readAttr(tag.raw, "data-timeline-role") !== "room-tone") {
+        // A room tone plays another stretch of the file under the video's own sound to bridge a cut: it is meant.
         audios.push([src, source]);
       }
     }
@@ -849,7 +893,11 @@ export const mediaRules: Array<(ctx: LintContext) => HyperframeLintFinding[]> = 
 
   // audio_group_carve_attr
   findAudioGroupCarveAttrFindings,
+
+  // audio_group_holds_elements
+  findAudioGroupHoldsElementsFindings,
   findLinkedClipFindings,
+  findUnreadableAudioAttributeFindings,
 ];
 
 /**
@@ -872,7 +920,7 @@ function findVolumeTweenOverridesGainFindings(ctx: LintContext): HyperframeLintF
     // the case it exists to bless.
     .map((tag) => ({ tag, volume: Number(readAttr(tag.raw, "data-volume") ?? "1") }))
     .filter((entry) => Number.isFinite(entry.volume) && entry.volume !== 1)
-    // A lane already has its own rule, and it wins over both of these.
+    // A lane silences the tween (its own rule says so) and scales by data-volume.
     .filter((entry) => !readDecodedAttr(entry.tag.raw, "data-automation"))
     .map((entry) => ({ ...entry, id: readAttr(entry.tag.raw, "id") }))
     .filter((entry): entry is typeof entry & { id: string } => Boolean(entry.id));
@@ -889,7 +937,10 @@ function findVolumeTweenOverridesGainFindings(ctx: LintContext): HyperframeLintF
       message: `#${id} has data-volume="${volume}" (${db}) and a GSAP tween on \`volume\`. Tween values are absolute: they REPLACE this gain rather than scale it, so wherever the tween names a value the clip plays at that value, not at ${db}.`,
       elementId: id,
       fixHint:
-        "Write the tween's targets in the same absolute gain (e.g. `volume: 1.95`, not `volume: 1`), or reset data-volume to 1 and let the tween carry the level on its own.",
+        (volume === 0
+          ? 'This clip is authored silent (`data-volume="0"`). To keep it silent, drop the volume tween; to let the tween carry the level, set `data-volume="1"` and choose its absolute volume targets deliberately. '
+          : `Keep the level you set: use an absolute gain for each level the tween should reach. Use \`volume: ${volume}\` where it should reach this clip's authored level; keep \`volume: 0\` at endpoints intended to be silent. `) +
+        "If the level is in doubt, measure the rendered file with `hyperframes audio render.mp4` (replace render.mp4 with your output file) before changing it.",
       snippet: truncateSnippet(tag.raw),
     });
   }
@@ -1107,6 +1158,34 @@ function findAudioGroupTimingAttrFindings(ctx: LintContext): HyperframeLintFindi
       elementId,
       fixHint: `Remove ${present.map((attr) => `\`${attr}\``).join(", ")} from the group element.`,
       snippet: truncateSnippet(tag.raw),
+    });
+  }
+  return findings;
+}
+
+/** A bus holds nothing; a self-closed `<hf-audio-group />` stays open in HTML and takes in every later sibling. */
+function findAudioGroupHoldsElementsFindings(ctx: LintContext): HyperframeLintFinding[] {
+  const findings: HyperframeLintFinding[] = [];
+  for (const group of ctx.tags) {
+    if (group.name !== "hf-audio-group") continue;
+    const end = group.closeIndex ?? Number.POSITIVE_INFINITY;
+    const held = ctx.tags.filter((tag) => tag.index > group.index && tag.index < end);
+    if (held.length === 0) continue;
+    const elementId = readAttr(group.raw, "id") || undefined;
+    const first = readAttr(held[0]!.raw, "id");
+    findings.push({
+      code: "audio_group_holds_elements",
+      severity: "warning",
+      message:
+        `${elementId ? `#${elementId}` : "This audio group"} holds ${held.length} element(s), ` +
+        `starting with <${held[0]!.name}${first ? `#${first}` : ""}>. Being inside it routes no audio ` +
+        "through the bus (only `data-audio-group` does), and while the group has `data-hidden` they are " +
+        "hidden and silenced in preview and render.",
+      elementId,
+      fixHint:
+        "Close the group with `</hf-audio-group>` right after its opening tag (`/>` does not close a custom " +
+        "element), and give clips meant for this bus `data-audio-group`.",
+      snippet: truncateSnippet(group.raw),
     });
   }
   return findings;

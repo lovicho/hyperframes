@@ -1,10 +1,16 @@
+import { authoredTrack } from "@hyperframes/parsers/timeline-lanes";
+import { sourceLengthOf } from "./sourceLength";
 import type {
   RuntimeTimelineClip,
   RuntimeTimelineMessage,
   RuntimeTimelineScene,
   RuntimeTimelineLike,
 } from "./types";
-import { stableClipId } from "./clipTree";
+import { transitionLabelsForDocument } from "./transitionLabels";
+import { unproxiedSrc } from "./proxySrc";
+import { clipOwnIds, stableClipId } from "./clipTree";
+import { CLIP_NODES } from "./clipNodes";
+import { isMountedCompositionRoot } from "./flattenedRoot";
 import { findRootCompositionElement, parseCompositionDimension } from "./compositionDimension";
 import {
   AUTHORED_DURATION_ATTR,
@@ -13,7 +19,7 @@ import {
 } from "./authoredTiming";
 import { swallow } from "./diagnostics";
 import { readTimelineDurationSeconds } from "./timelineDuration";
-import { readElementPlaybackRate, readElementPlaybackStart } from "./media";
+import { readElementPlaybackRate, readMediaStart } from "./playbackRate";
 import {
   parseStrictFiniteTimingNumber,
   resolveMediaElementDurationSeconds,
@@ -22,35 +28,38 @@ import {
 } from "./playbackRate";
 import { resolveCssStackingContextId } from "./stackingContext";
 import { createRuntimeStartTimeResolver } from "./startResolver";
-import { isClipVisibleAt } from "./clipWindow";
-import { exportClipWindow } from "../inline-scripts/parityContract";
+import { isClipOnScreenAt } from "./clipWindow";
 import { isSceneLikeCompositionId } from "../slideshow/index.js";
 import { COMPOSITION_CONTRACT_VERSION } from "../compositionContract.js";
 import { runtimeProtocolMetadata } from "./protocol.js";
 import { isElementNode, isMediaElement } from "./domRealm";
+import { readSentTextLayer } from "./editingElement";
 import { LOOP_INFLATED_TIMELINE_SECONDS } from "./compositionLength";
 import { cutToHostSlots } from "../mediaTiming";
 
-export function isRuntimeElementVisibleAt(
-  rawNode: HTMLElement,
+export function runtimeElementWindow(
+  rawNode: Element,
   options: {
-    currentTime: number;
-    compositionDuration: number;
-    canonicalFps: number;
-    exportRenderSeek: boolean;
     timelineRegistry: Record<string, RuntimeTimelineLike | undefined>;
     resolver: ReturnType<typeof createRuntimeStartTimeResolver>;
   },
-): boolean {
+): { start: number; end: number } | null {
   const tag = rawNode.tagName.toLowerCase();
   if (tag === "script" || tag === "style" || tag === "link" || tag === "meta") {
-    return false;
+    return null;
   }
 
   const isMedia = tag === "video" || tag === "audio";
+  const inheritedHost =
+    (rawNode.hasAttribute("data-composition-id") ? rawNode.parentElement : rawNode)?.closest(
+      "[data-composition-id]",
+    ) ?? null;
+  const fallbackStart = inheritedHost
+    ? options.resolver.resolveStartForElement(inheritedHost, 0)
+    : 0;
   const start = isMedia
     ? options.resolver.resolveMediaStartForElement(rawNode)
-    : options.resolver.resolveStartForElement(rawNode, 0);
+    : options.resolver.resolveStartForElement(rawNode, fallbackStart);
   let duration = options.resolver.resolveDurationForElement(rawNode);
   const compId = rawNode.getAttribute("data-composition-id");
   if (compId) {
@@ -70,16 +79,30 @@ export function isRuntimeElementVisibleAt(
       duration = liveDuration;
     }
   }
-  const computedEnd =
-    duration != null && duration > 0 ? start + duration : Number.POSITIVE_INFINITY;
-  // Export seeks snap to frame boundaries; interactive visibility uses authored seconds.
-  const clipWindow = options.exportRenderSeek
-    ? exportClipWindow(start, computedEnd, options.canonicalFps)
-    : { start, end: computedEnd };
-  return isClipVisibleAt(
+  const isRoot = compId !== null && rawNode === findRootCompositionElement(rawNode.ownerDocument);
+  return {
+    start,
+    end: !isRoot && duration != null && duration > 0 ? start + duration : Number.POSITIVE_INFINITY,
+  };
+}
+
+export function isRuntimeElementVisibleAt(
+  rawNode: Element,
+  options: {
+    currentTime: number;
+    compositionDuration: number;
+    canonicalFps: number;
+    timelineRegistry: Record<string, RuntimeTimelineLike | undefined>;
+    resolver: ReturnType<typeof createRuntimeStartTimeResolver>;
+  },
+): boolean {
+  const span = runtimeElementWindow(rawNode, options);
+  if (!span) return false;
+  return isClipOnScreenAt(
     options.currentTime,
-    clipWindow.start,
-    clipWindow.end,
+    span.start,
+    span.end,
+    options.canonicalFps,
     options.compositionDuration,
   );
 }
@@ -88,7 +111,7 @@ function parseNum(value: string | null | undefined): number | null {
   return parseStrictFiniteTimingNumber(value);
 }
 
-function parseElementDurationAttr(element: Element): number | null {
+export function parseElementDurationAttr(element: Element): number | null {
   const publicDuration = element.getAttribute("data-duration");
   const authoredDuration = element.getAttribute(AUTHORED_DURATION_ATTR);
   const resolved = resolveAuthoredTimingWindow({
@@ -132,16 +155,12 @@ function maxDefinedNumber(...values: Array<number | null>): number | null {
   return Math.max(...finite);
 }
 
-/**
- * Parse an authored track attribute, honoring 0 (a valid top-lane index).
- * `parseInt(...) || fallback` silently replaced authored track 0 with the
- * synthetic fallback, so track-0 clips drifted to the bottom of the timeline.
- */
+/** An element's authored track, else `fallback` (parsers' authoredTrack, which laneClipsOf shares). */
 export function parseAuthoredTrack(el: Element, fallback: number): number {
-  const raw = el.getAttribute("data-track-index") ?? el.getAttribute("data-track");
-  if (raw == null) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) ? parsed : fallback;
+  return authoredTrack(
+    el.getAttribute("data-track-index") ?? el.getAttribute("data-track"),
+    fallback,
+  );
 }
 
 function toAbsoluteAssetUrl(rawValue: string | null | undefined): string | null {
@@ -157,13 +176,13 @@ function toAbsoluteAssetUrl(rawValue: string | null | undefined): string | null 
 }
 
 function resolveNodeAssetUrl(node: Element): string | null {
-  const src = node.getAttribute("src") ?? node.getAttribute("data-src");
+  const src = unproxiedSrc(node) ?? node.getAttribute("data-src");
   if (src) return toAbsoluteAssetUrl(src);
   const compositionSrc = node.getAttribute("data-composition-src");
   if (compositionSrc) return toAbsoluteAssetUrl(compositionSrc);
   const mediaDescendant = node.querySelector("img[src], video[src], audio[src], source[src]");
   if (!mediaDescendant) return null;
-  return toAbsoluteAssetUrl(mediaDescendant.getAttribute("src"));
+  return toAbsoluteAssetUrl(unproxiedSrc(mediaDescendant));
 }
 
 function getFirstClassToken(node: Element): string | null {
@@ -246,16 +265,20 @@ function buildTimelineClipLabel(node: Element, kind: RuntimeTimelineClip["kind"]
   return `${humanizeTimelineToken(kind)} ${ordinal + 1}`;
 }
 
-export function collectRuntimeTimelinePayload(params: {
-  canonicalFps: number;
-}): RuntimeTimelineMessage {
-  const runtimeWindow = window as Window & {
-    __timelines?: Record<string, RuntimeTimelineLike | undefined>;
-  };
-  const timelineRegistry = runtimeWindow.__timelines ?? {};
+export type ParkedTimelineScene = { name: string; host: () => Element };
+
+/** The root timeline's window and each clip's place on it, the one owner of a clip's start and duration: for the
+ * runtime's payload, and for laneClipsOf, which reads a page with no timeline registry and no media loaded. */
+export function createClipTiming(params: {
+  doc: Document;
+  timelineRegistry: Record<string, RuntimeTimelineLike | undefined>;
+  root?: Element | null;
+}) {
+  const { doc, timelineRegistry } = params;
   const startResolver = createRuntimeStartTimeResolver({
     timelineRegistry,
     includeAuthoredTimingAttrs: true,
+    documentRef: doc,
   });
   const resolveTimelineDurationSeconds = (compositionId: string | null): number | null => {
     if (!compositionId) return null;
@@ -264,7 +287,7 @@ export function collectRuntimeTimelinePayload(params: {
   };
   const resolveMediaWindowEndSeconds = (): number | null => {
     const mediaNodes = Array.from(
-      document.querySelectorAll("video[data-start], audio[data-start]"),
+      doc.querySelectorAll("video[data-start], audio[data-start]"),
     ) as Array<HTMLVideoElement | HTMLAudioElement>;
     if (mediaNodes.length === 0) return null;
     let maxWindowEndSeconds = 0;
@@ -318,15 +341,16 @@ export function collectRuntimeTimelinePayload(params: {
     };
   };
 
-  const root = findRootCompositionElement();
-  const compositionNodes = Array.from(document.querySelectorAll("[data-composition-id]"));
+  const root = params.root !== undefined ? params.root : findRootCompositionElement(doc);
+  const compositionNodes = Array.from(doc.querySelectorAll("[data-composition-id]"));
   const rootCompositionId = root?.getAttribute("data-composition-id") ?? null;
   const rootCompositionStart = root ? startResolver.resolveStartForElement(root, 0) : 0;
   const mediaWindowEnd = resolveMediaWindowEndSeconds();
   const mediaWindowDuration =
     mediaWindowEnd != null ? Math.max(0, mediaWindowEnd - Math.max(0, rootCompositionStart)) : null;
   const rootDurationFromTimeline = resolveTimelineDurationSeconds(rootCompositionId);
-  const rootDurationFromAttr = parseElementDurationAttr(root ?? document.body);
+  const rootDurationNode = root ?? doc.body ?? doc.documentElement;
+  const rootDurationFromAttr = rootDurationNode ? parseElementDurationAttr(rootDurationNode) : null;
   const compositionWindowEnd = maxDefinedNumber(
     ...compositionNodes
       .filter((node) => node !== root)
@@ -401,26 +425,11 @@ export function collectRuntimeTimelinePayload(params: {
     if (!Number.isFinite(start) || start >= timelineWindowEnd) return 0;
     return Math.max(0, Math.min(duration, timelineWindowEnd - start));
   };
-  const clips: RuntimeTimelineClip[] = [];
-  const scenes: RuntimeTimelineScene[] = [];
-  // Only collect elements that are explicitly part of the timeline:
-  // - Elements with data-start or data-track-index (timed clips)
-  // - Elements with data-composition-id (sub-compositions)
-  // - Media elements (video, audio, img)
-  // Elements without data-start (e.g. GSAP-animated scenes) are not included
-  // as clips — they have no declared timing so the timeline can't show their
-  // actual visibility window. They can still appear as scenes via the separate
-  // scene collection below.
-  const nodes = Array.from(
-    document.querySelectorAll(
-      "[data-start], [data-track-index], [data-composition-id], video, audio, img",
-    ),
-  );
-  let maxEnd = 0;
-  for (const [i, node] of nodes.entries()) {
-    if (node === root) continue;
+  /** A clip's place on the root timeline as the runtime draws it, or null when the timeline leaves it out. */
+  const timingOf = (node: Element): ClipTiming | null => {
+    if (node === root || isMountedCompositionRoot(node)) return null;
     if (["SCRIPT", "STYLE", "LINK", "META", "TEMPLATE", "NOSCRIPT"].includes(node.tagName))
-      continue;
+      return null;
     const compositionContext = resolveNearestCompositionContext(node, root);
     const tag = node.tagName.toLowerCase();
     let start =
@@ -434,8 +443,8 @@ export function collectRuntimeTimelinePayload(params: {
       duration = resolveTimelineDurationSeconds(nodeCompositionId);
     }
     if (duration == null && isMediaElement(node)) {
-      if (Number.isFinite(node.duration)) {
-        duration = resolveNaturalMediaTimelineDuration(node, node.duration);
+      if (Number.isFinite(sourceLengthOf(node))) {
+        duration = resolveNaturalMediaTimelineDuration(node, sourceLengthOf(node));
       }
     }
     if (duration == null) duration = resolveTimedImageDurationSeconds(node, start);
@@ -447,37 +456,100 @@ export function collectRuntimeTimelinePayload(params: {
         duration = Math.max(0, inheritedEnd - start);
       }
     }
-    if (duration == null || duration <= 0) continue;
+    if (duration == null || duration <= 0) return null;
     duration = clampDurationToRootWindow(start, duration);
-    if (duration <= 0) continue;
+    if (duration <= 0) return null;
     const slots = startResolver.resolveHostSlotsForElement(node);
     if (slots.length > 0) {
       const played = cutToHostSlots({ start, end: start + duration }, slots);
       const keepZeroLengthSoStudioNestsChildren = isNestedHost;
-      if (played.end <= played.start && !keepZeroLengthSoStudioNestsChildren) continue;
+      if (played.end <= played.start && !keepZeroLengthSoStudioNestsChildren) return null;
       start = played.start;
       duration = played.end - played.start;
     }
-    const end = start + duration;
-    maxEnd = Math.max(maxEnd, end);
-    const kind: RuntimeTimelineClip["kind"] =
-      nodeCompositionId && nodeCompositionId !== rootCompositionId
-        ? "composition"
-        : tag === "video"
-          ? "video"
-          : tag === "audio"
-            ? "audio"
-            : tag === "img"
-              ? "image"
-              : "element";
-    clips.push({
+    return { start, duration, tag, nodeCompositionId, isNestedHost, compositionContext };
+  };
+  return {
+    root,
+    rootCompositionDuration,
+    compositionNodes,
+    startResolver,
+    resolveTimelineDurationSeconds,
+    clampDurationToRootWindow,
+    timingOf,
+  };
+}
+
+interface ClipTiming {
+  start: number;
+  duration: number;
+  tag: string;
+  nodeCompositionId: string | null;
+  isNestedHost: boolean;
+  compositionContext: {
+    parentCompositionId: string | null;
+    compositionAncestors: string[];
+    inheritedStart: number | null;
+    inheritedDuration: number | null;
+  };
+}
+
+export function collectRuntimeTimelinePayload(params: {
+  canonicalFps: number;
+  parked?: ParkedTimelineScene[];
+  parkedClips?: Map<string, RuntimeTimelineClip[]>;
+}): RuntimeTimelineMessage {
+  const stackingByParent = new Map<Element | null, string>();
+  const runtimeWindow = window as Window & {
+    __timelines?: Record<string, RuntimeTimelineLike | undefined>;
+  };
+  const timelineRegistry = runtimeWindow.__timelines ?? {};
+  const transitionLabels = transitionLabelsForDocument(document, timelineRegistry);
+  const {
+    root,
+    rootCompositionDuration,
+    compositionNodes,
+    startResolver,
+    resolveTimelineDurationSeconds,
+    clampDurationToRootWindow,
+    timingOf,
+  } = createClipTiming({ doc: document, timelineRegistry });
+  const ownTimelineLength = (compositionId: string): number | null => {
+    try {
+      const length = timelineRegistry[compositionId]?.duration?.();
+      return typeof length === "number" && Number.isFinite(length) ? length : null;
+    } catch (err) {
+      swallow("runtime.timeline.ownLength", err);
+      return null;
+    }
+  };
+  const clips: RuntimeTimelineClip[] = [];
+  const scenes: RuntimeTimelineScene[] = [];
+  // Clips are only what declares timing (CLIP_NODES); a GSAP-only scene has none, so it shows as a scene below.
+  const nodes = Array.from(document.querySelectorAll(CLIP_NODES));
+  let maxEnd = 0;
+  const clipOf = (node: Element, i: number): RuntimeTimelineClip | null => {
+    const timing = timingOf(node);
+    if (!timing) return null;
+    const { start, duration, tag, nodeCompositionId, isNestedHost, compositionContext } = timing;
+    const kind: RuntimeTimelineClip["kind"] = isNestedHost
+      ? "composition"
+      : tag === "video"
+        ? "video"
+        : tag === "audio"
+          ? "audio"
+          : tag === "img"
+            ? "image"
+            : "element";
+    return {
       id: stableClipId(node) ?? nodeCompositionId ?? null,
+      ...clipOwnIds(node),
       label: buildTimelineClipLabel(node, kind, clips.length),
       start,
       duration,
       track: parseAuthoredTrack(node, i),
       zIndex: readInlineZIndex(node),
-      stackingContextId: resolveCssStackingContextId(node),
+      stackingContextId: resolveCssStackingContextId(node, stackingByParent),
       kind,
       tagName: tag,
       compositionId: node.getAttribute("data-composition-id"),
@@ -485,14 +557,37 @@ export function collectRuntimeTimelinePayload(params: {
       parentCompositionId: compositionContext.parentCompositionId,
       nodePath: null,
       compositionSrc: toAbsoluteAssetUrl(node.getAttribute("data-composition-src")),
-      playbackStart: readElementPlaybackStart(node),
+      playbackStart: readMediaStart(node),
       playbackRate: readElementPlaybackRate(node),
       assetUrl: resolveNodeAssetUrl(node),
       timelineRole: node.getAttribute("data-timeline-role"),
       timelineLabel: node.getAttribute("data-timeline-label"),
       timelineGroup: node.getAttribute("data-timeline-group"),
       timelinePriority: parseNum(node.getAttribute("data-timeline-priority")),
-    });
+      text: readSentTextLayer(node),
+      transitionLabel: transitionLabels.get(node) ?? null,
+      timelineDuration:
+        isNestedHost && nodeCompositionId ? ownTimelineLength(nodeCompositionId) : null,
+    };
+  };
+  const addClip = (clip: RuntimeTimelineClip) => {
+    clips.push(clip);
+    maxEnd = Math.max(maxEnd, clip.start + clip.duration);
+  };
+  for (const [i, node] of nodes.entries()) {
+    const clip = clipOf(node, i);
+    if (clip) addClip(clip);
+  }
+  for (const scene of params.parked ?? []) {
+    let parkedClips = params.parkedClips?.get(scene.name);
+    if (!parkedClips) {
+      const offset = nodes.length;
+      parkedClips = Array.from(scene.host().querySelectorAll(CLIP_NODES)).flatMap(
+        (node, j) => clipOf(node, offset + j) ?? [],
+      );
+      params.parkedClips?.set(scene.name, parkedClips);
+    }
+    for (const clip of parkedClips) addClip(clip);
   }
   // ── GSAP introspection ──────────────────────────────────────────────────
   // Discover elements animated by GSAP that weren't picked up by the DOM query
@@ -579,6 +674,7 @@ export function collectRuntimeTimelinePayload(params: {
           maxEnd = Math.max(maxEnd, range.start + clampedDuration);
           clips.push({
             id: el.id,
+            ...clipOwnIds(el),
             label:
               el.getAttribute("data-timeline-label") ??
               el.getAttribute("data-label") ??
@@ -588,7 +684,7 @@ export function collectRuntimeTimelinePayload(params: {
             duration: clampedDuration,
             track: parseAuthoredTrack(el, gsapTrack),
             zIndex: readInlineZIndex(el),
-            stackingContextId: resolveCssStackingContextId(el),
+            stackingContextId: resolveCssStackingContextId(el, stackingByParent),
             kind: "element",
             tagName: el.tagName.toLowerCase(),
             compositionId: el.getAttribute("data-composition-id"),
@@ -596,13 +692,16 @@ export function collectRuntimeTimelinePayload(params: {
             parentCompositionId: rootCompositionIdForGsap,
             nodePath: null,
             compositionSrc: null,
-            playbackStart: readElementPlaybackStart(el),
+            playbackStart: readMediaStart(el),
             playbackRate: readElementPlaybackRate(el),
             assetUrl: null,
             timelineRole: el.getAttribute("data-timeline-role"),
             timelineLabel: el.getAttribute("data-timeline-label"),
             timelineGroup: el.getAttribute("data-timeline-group"),
             timelinePriority: parseNum(el.getAttribute("data-timeline-priority")),
+            text: readSentTextLayer(el),
+            transitionLabel: transitionLabels.get(el) ?? null,
+            timelineDuration: null,
           });
           gsapClipIds.add(el.id);
         }
@@ -636,6 +735,7 @@ export function collectRuntimeTimelinePayload(params: {
       maxEnd = Math.max(maxEnd, clampedDuration);
       clips.push({
         id: el.id,
+        ...clipOwnIds(el),
         label:
           el.getAttribute("data-timeline-label") ??
           el.getAttribute("data-label") ??
@@ -645,7 +745,7 @@ export function collectRuntimeTimelinePayload(params: {
         duration: clampedDuration,
         track: parseAuthoredTrack(el, overlayTrack),
         zIndex: readInlineZIndex(el),
-        stackingContextId: resolveCssStackingContextId(el),
+        stackingContextId: resolveCssStackingContextId(el, stackingByParent),
         kind: "element",
         tagName: tag,
         compositionId: el.getAttribute("data-composition-id"),
@@ -653,13 +753,16 @@ export function collectRuntimeTimelinePayload(params: {
         parentCompositionId: rootCompositionIdForGsap,
         nodePath: null,
         compositionSrc: null,
-        playbackStart: readElementPlaybackStart(el),
+        playbackStart: readMediaStart(el),
         playbackRate: readElementPlaybackRate(el),
         assetUrl: null,
         timelineRole,
         timelineLabel: el.getAttribute("data-timeline-label"),
         timelineGroup: el.getAttribute("data-timeline-group"),
         timelinePriority: parseNum(el.getAttribute("data-timeline-priority")),
+        text: readSentTextLayer(el),
+        transitionLabel: transitionLabels.get(el) ?? null,
+        timelineDuration: null,
       });
       gsapClipIds.add(el.id);
     }

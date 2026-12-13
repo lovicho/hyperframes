@@ -23,7 +23,6 @@
 // those set mirrors into the exact dir the agent reads.
 
 import {
-  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -34,9 +33,14 @@ import {
   symlinkSync,
   unlinkSync,
 } from "node:fs";
+import { copyDirSync } from "./copyDir.js";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { AGENT_GLOBAL_DIRS, type AgentDirBase } from "./agentDirs.generated.js";
+import {
+  AGENT_GLOBAL_DIRS,
+  type AgentDirBase,
+  type AgentGlobalDir,
+} from "./agentDirs.generated.js";
 
 /**
  * Agents that natively discover the universal `~/.agents/skills` store globally
@@ -54,6 +58,17 @@ import { AGENT_GLOBAL_DIRS, type AgentDirBase } from "./agentDirs.generated.js";
  * here next to the mirror logic that needs it.
  */
 const UNIVERSAL_STORE_READERS = new Set(["pi", "codex"]);
+
+const EXTRA_GLOBAL_DIRS: readonly AgentGlobalDir[] = [
+  { agent: "antigravity", base: "home", sub: ".gemini/config/skills" },
+];
+
+export const EXTRA_GLOBAL_SKILL_DIRS: ReadonlyArray<{ agent: string; sub: string }> = [
+  ...AGENT_GLOBAL_DIRS,
+  ...EXTRA_GLOBAL_DIRS,
+]
+  .filter((entry) => entry.base === "home" && entry.sub.split("/").filter(Boolean).length > 2)
+  .map(({ agent, sub }) => ({ agent, sub }));
 
 export interface MirrorResult {
   /** The store mirrored from, or null when no global Claude store was found. */
@@ -195,7 +210,7 @@ function linkOrCopy(
   if (unsafe) return unsafe;
   rmSync(targetSkill, { recursive: true, force: true });
   if (platform === "win32") {
-    cpSync(sourceSkill, targetSkill, { recursive: true });
+    copyDirSync(sourceSkill, targetSkill);
   } else {
     symlinkSync(relative(dirname(targetSkill), sourceSkill), targetSkill);
   }
@@ -308,7 +323,7 @@ export function mirrorGlobalSkills(opts: {
 
   const mirrored: { agent: string; dir: string }[] = [];
   const skipped: MirrorResult["skipped"] = [];
-  for (const { agent, base, sub } of AGENT_GLOBAL_DIRS) {
+  for (const { agent, base, sub } of [...AGENT_GLOBAL_DIRS, ...EXTRA_GLOBAL_DIRS]) {
     const targetDir = join(bases[base], ...sub.split("/").filter(Boolean));
     if (targetDir === source || targetDir === universalStore) continue; // install-owned
     if (UNIVERSAL_STORE_READERS.has(agent)) {

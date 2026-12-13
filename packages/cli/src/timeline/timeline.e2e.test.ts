@@ -1,12 +1,30 @@
-import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { spawn, spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { availableParallelism, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isClipVisibleAt } from "@hyperframes/core";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+import { warmTestExecutable } from "../utils/processTestUtils.js";
 
 const cliEntry = resolve(fileURLToPath(import.meta.url), "..", "..", "cli.ts");
+
+beforeAll(
+  () =>
+    warmTestExecutable("bun", ["run", cliEntry, "timeline", "--help"], {
+      env: { ...process.env, HYPERFRAMES_SKIP_UPDATE_CHECK: "1" },
+    }),
+  130_000,
+);
 
 function project(): string {
   const dir = mkdtempSync(join(tmpdir(), "hf-timeline-cli-"));
@@ -42,20 +60,60 @@ function batchProject() {
   return { dir, files, sources, before, planPath };
 }
 
-function run(dir: string, ...args: string[]) {
-  return spawnSync(
-    "bun",
-    ["run", cliEntry, "timeline", args[0]!, "--dir", dir, "--json", ...args.slice(1)],
-    {
-      cwd: dir,
-      encoding: "utf8",
-      timeout: 30_000,
-      env: { ...process.env, HYPERFRAMES_SKIP_UPDATE_CHECK: "1" },
-    },
-  );
+const hasFfprobe = spawnSync("ffprobe", ["-version"]).status === 0;
+const maxConcurrentCli = Math.min(4, Math.max(2, availableParallelism()));
+let activeCli = 0;
+const cliQueue: Array<() => void> = [];
+
+function runCli(
+  cwd: string,
+  args: string[],
+): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun, rejectRun) => {
+    const start = () => {
+      activeCli += 1;
+      const child = spawn("bun", ["run", cliEntry, "timeline", ...args], {
+        cwd,
+        env: { ...process.env, HYPERFRAMES_SKIP_UPDATE_CHECK: "1" },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, 30_000);
+      const release = () => {
+        clearTimeout(timer);
+        activeCli -= 1;
+        cliQueue.shift()?.();
+      };
+      child.once("error", (err) => {
+        release();
+        rejectRun(err);
+      });
+      child.once("close", (status) => {
+        release();
+        resolveRun({ status, stdout, stderr });
+      });
+    };
+    if (activeCli < maxConcurrentCli) start();
+    else cliQueue.push(start);
+  });
 }
 
-describe("timeline project inspection", () => {
+function run(dir: string, ...args: string[]) {
+  return runCli(dir, [args[0]!, "--dir", dir, "--json", ...args.slice(1)]);
+}
+
+describe.concurrent("timeline project inspection", () => {
   it.each([
     { name: "absolute", directory: "absolute", json: true, flagFirst: false },
     { name: "relative", directory: "relative", json: true, flagFirst: false },
@@ -63,7 +121,7 @@ describe("timeline project inspection", () => {
     { name: "text", directory: "relative", json: false, flagFirst: false },
     { name: "subcommand-named directory", directory: "move", json: true, flagFirst: false },
     { name: "literal subcommand name", directory: "literalMove", json: true, flagFirst: false },
-  ])("inspects a $name project from another directory", ({ directory, json, flagFirst }) => {
+  ])("inspects a $name project from another directory", async ({ directory, json, flagFirst }) => {
     const parent = mkdtempSync(join(tmpdir(), "hf-timeline-inspect-"));
     try {
       const name =
@@ -82,12 +140,7 @@ describe("timeline project inspection", () => {
               ? ["--json", argument]
               : [argument, "--json"]
             : [argument];
-      const result = spawnSync("bun", ["run", cliEntry, "timeline", ...args], {
-        cwd: parent,
-        encoding: "utf8",
-        timeout: 30_000,
-        env: { ...process.env, HYPERFRAMES_SKIP_UPDATE_CHECK: "1" },
-      });
+      const result = await runCli(parent, args);
       expect(result.status, result.stderr).toBe(0);
       if (json) {
         const output: unknown = JSON.parse(result.stdout);
@@ -108,16 +161,11 @@ describe("timeline project inspection", () => {
     { args: ["--json", "--unknown-option"], diagnostic: "Unknown flag: --unknown-option" },
     { args: ["--json", "extra-project"], diagnostic: "Unexpected extra argument" },
     { args: ["--", "extra-project"], diagnostic: "Unexpected extra argument" },
-  ])("keeps inspection argument validation for $diagnostic", ({ args, diagnostic }) => {
+  ])("keeps inspection argument validation for $diagnostic", async ({ args, diagnostic }) => {
     const dir = project();
     const source = readFileSync(join(dir, "index.html"), "utf8");
     try {
-      const result = spawnSync("bun", ["run", cliEntry, "timeline", dir, ...args], {
-        cwd: dir,
-        encoding: "utf8",
-        timeout: 30_000,
-        env: { ...process.env, HYPERFRAMES_SKIP_UPDATE_CHECK: "1" },
-      });
+      const result = await runCli(dir, [dir, ...args]);
       expect(result.status).not.toBe(0);
       expect(result.stderr + result.stdout).toContain(diagnostic);
       expect(readFileSync(join(dir, "index.html"), "utf8")).toBe(source);
@@ -127,16 +175,16 @@ describe("timeline project inspection", () => {
   });
 });
 
-describe("timeline edit command", () => {
+describe.concurrent("timeline edit command", () => {
   it.each([
     ["move", ["#clip", "+1"], 'data-start="2"'],
     ["trim", ["#clip", "--duration", "1"], 'data-duration="1"'],
     ["split", ["#clip", "2"], 'id="clip-2"'],
     ["delete", ["#clip"], 'id="clip"'],
-  ])("executes %s against a temp project", (verb, args, marker) => {
+  ])("executes %s against a temp project", async (verb, args, marker) => {
     const dir = project();
     try {
-      const result = run(dir, verb, ...args);
+      const result = await run(dir, verb, ...args);
       expect(result.status, result.stderr).toBe(0);
       const output = JSON.parse(result.stdout) as {
         before: Array<{ ref: string }>;
@@ -160,10 +208,10 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("runs an edit subcommand whose clip reference follows an argument separator", () => {
+  it("runs an edit subcommand whose clip reference follows an argument separator", async () => {
     const dir = project();
     try {
-      const result = run(dir, "move", "--plan", "--", "#clip", "+1");
+      const result = await run(dir, "move", "--plan", "--", "#clip", "+1");
       expect(result.status, result.stderr).toBe(0);
       const output: unknown = JSON.parse(result.stdout);
       expect(output).toMatchObject({
@@ -177,12 +225,12 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("names an id-less hf ref split from its stable id", () => {
+  it("names an id-less hf ref split from its stable id", async () => {
     const dir = project();
     try {
       const indexPath = join(dir, "index.html");
       writeFileSync(indexPath, readFileSync(indexPath, "utf8").replace('id="clip"', ""));
-      const result = run(dir, "split", "hf:clip", "2");
+      const result = await run(dir, "split", "hf:clip", "2");
       expect(result.status, result.stderr).toBe(0);
       expect(readFileSync(indexPath, "utf8")).toContain('id="clip-2"');
     } finally {
@@ -190,7 +238,7 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("keeps a sub-composition's place in both halves of a split", () => {
+  it("keeps a sub-composition's place in both halves of a split", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hf-timeline-split-host-"));
     try {
       writeFileSync(
@@ -201,7 +249,7 @@ describe("timeline edit command", () => {
         join(dir, "sub.html"),
         `<div data-composition-id="sub" data-duration="4"><div id="inner" data-start="0" data-duration="4"></div></div>`,
       );
-      const result = run(dir, "split", "#host", "3");
+      const result = await run(dir, "split", "#host", "3");
       expect(result.status, result.stderr).toBe(0);
       const html = readFileSync(join(dir, "index.html"), "utf8");
       const tag = (id: string) => html.match(new RegExp(`<[^>]*\\sid="${id}"[^>]*>`))?.[0];
@@ -212,12 +260,86 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("uses the next free numeric split suffix on repeat", () => {
+  it("deletes only the --start/--end range of a video clip, keeping both sides", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "hf-timeline-range-delete-"));
+    try {
+      const indexPath = join(dir, "index.html");
+      writeFileSync(
+        indexPath,
+        `<div data-composition-id="main" data-duration="12"><video id="clip" src="a.mp4" data-start="1" data-duration="4" data-track-index="0"></video></div>`,
+      );
+      const planned = await run(dir, "delete", "#clip", "--start", "2", "--end", "3", "--plan");
+      expect(planned.status, planned.stderr).toBe(0);
+      const kept = [
+        expect.objectContaining({ ref: "#clip", start: 1, end: 2 }),
+        expect.objectContaining({ ref: "#clip-2", start: 3, end: 5 }),
+      ];
+      expect(JSON.parse(planned.stdout).after).toEqual(kept);
+      const applied = await run(dir, "delete", "#clip", "--start", "2", "--end", "3");
+      expect(applied.status, applied.stderr).toBe(0);
+      expect(JSON.parse(applied.stdout).after).toEqual(kept);
+      const html = readFileSync(indexPath, "utf8");
+      const tag = (id: string) => html.match(new RegExp(`<[^>]*\\sid="${id}"[^>]*>`))?.[0];
+      expect(tag("clip-2")).toContain('data-media-start="2"');
+      expect(html).not.toContain('id="clip-3"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a delete range that reaches outside the clip, without writing", async () => {
     const dir = project();
     try {
-      const first = run(dir, "split", "#clip", "1.5");
+      const before = readFileSync(join(dir, "index.html"), "utf8");
+      const result = await run(dir, "delete", "#clip", "--start", "2", "--end", "4");
+      expect(result.status).toBe(2);
+      expect(result.stdout).toContain("is not inside #clip");
+      expect(readFileSync(join(dir, "index.html"), "utf8")).toBe(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["--at", ["delete", "#clip", "--at", "2"]],
+    ["--start", ["split", "#clip", "2", "--start", "1"]],
+    ["--duration", ["move", "#clip", "+1", "--duration", "1"]],
+    ["--overwrite", ["duplicate", "#clip", "--overwrite"]],
+    ["--end", ["set", "#clip", "volume=0.5", "--end", "2"]],
+  ])("refuses a flag its verb does not use (%s), without writing", async (flag, args) => {
+    const dir = project();
+    try {
+      const before = readFileSync(join(dir, "index.html"), "utf8");
+      const result = await run(dir, ...args);
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain(`Unknown flag: ${flag}`);
+      expect(readFileSync(join(dir, "index.html"), "utf8")).toBe(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an apply edit with a key its verb does not use, without writing", async () => {
+    const dir = project();
+    try {
+      const before = readFileSync(join(dir, "index.html"), "utf8");
+      const planPath = join(dir, "edits.json");
+      writeFileSync(planPath, JSON.stringify([{ verb: "delete", ref: "#clip", at: "2" }]));
+      const result = await run(dir, "apply", planPath);
+      expect(result.status).toBe(2);
+      expect(result.stdout).toContain("delete does not use at");
+      expect(readFileSync(join(dir, "index.html"), "utf8")).toBe(before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the next free numeric split suffix on repeat", async () => {
+    const dir = project();
+    try {
+      const first = await run(dir, "split", "#clip", "1.5");
       expect(first.status, first.stderr).toBe(0);
-      const second = run(dir, "split", "#clip-2", "2.5");
+      const second = await run(dir, "split", "#clip-2", "2.5");
       expect(second.status, second.stderr).toBe(0);
       const html = readFileSync(join(dir, "index.html"), "utf8");
       expect(html).toContain('id="clip-2"');
@@ -228,12 +350,12 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("refuses overlap", () => {
+  it("refuses overlap", async () => {
     const dir = project();
     try {
-      const result = run(dir, "move", "#clip", "4");
+      const result = await run(dir, "move", "#clip", "4");
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain("--overwrite");
+      expect(result.stdout).toContain("--overwrite");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -248,6 +370,27 @@ describe("timeline edit command", () => {
   };
   const endOf = (html: string, id: string) =>
     Number(clip(html, id).start) + Number(clip(html, id).duration);
+
+  it.each([
+    ["moves a hidden clip into its wrapper's window", ["move", "#lost", "8"], "lost", "8"],
+    ["moves a wrapper without colliding with its own clips", ["move", "#shot2", "4"], "shot2", "4"],
+    ["duplicates a clip inside its wrapper", ["duplicate", "#seen"], "seen", "6"],
+  ])("%s", async (_name, args, id, start) => {
+    const dir = mkdtempSync(join(tmpdir(), "hf-timeline-nested-"));
+    writeFileSync(
+      join(dir, "index.html"),
+      `<div data-composition-id="main" data-duration="12"><div id="shot2" data-hf-id="shot2" data-start="5" data-duration="5" data-track-index="0"><div id="seen" data-hf-id="seen" data-start="6" data-duration="2">In</div><div id="lost" data-hf-id="lost" data-start="0" data-duration="2">Out</div></div></div>`,
+    );
+    try {
+      const result = await run(dir, ...args);
+      expect(result.stderr).not.toContain("overlap");
+      expect(result.status).toBe(0);
+      expect(clip(readFileSync(join(dir, "index.html"), "utf8"), id).start).toBe(start);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   const visibleAt = (html: string, time: number, ids: string[]) =>
     ids.filter((id) => isClipVisibleAt(time, Number(clip(html, id).start), endOf(html, id), 40));
 
@@ -266,11 +409,11 @@ describe("timeline edit command", () => {
       composition(' data-fps="24"', ["a", "0", String(20 / 24 + 5e-7)], ["b", "2", "0.25"]),
     ],
     ["duplicate", ["#c", "--at", "1"], composition("", ["a", "0", "1.0000005"], ["c", "3", "1"])],
-  ])("refuses a %s that lands half a microsecond inside another clip", (verb, args, html) => {
+  ])("refuses a %s that lands half a microsecond inside another clip", async (verb, args, html) => {
     const dir = project();
     try {
       writeFileSync(join(dir, "index.html"), html);
-      expect(run(dir, verb, ...args).status).not.toBe(0);
+      expect((await run(dir, verb, ...args)).status).not.toBe(0);
       expect(readFileSync(join(dir, "index.html"), "utf8")).toBe(html);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -290,22 +433,22 @@ describe("timeline edit command", () => {
       composition("", ["a", "0", "1"], ["t", "1.0000005", "1"]),
       1.0000005 + 1,
     ],
-  ])("duplicates without snapping %s to the copy", (_, args, html, tStart) => {
+  ])("duplicates without snapping %s to the copy", async (_, args, html, tStart) => {
     const dir = project();
     try {
       writeFileSync(join(dir, "index.html"), html);
-      expect(run(dir, "duplicate", ...args).status).toBe(0);
+      expect((await run(dir, "duplicate", ...args)).status).toBe(0);
       expect(Number(clip(readFileSync(join(dir, "index.html"), "utf8"), "t").start)).toBe(tStart);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("trims a clip that only meets the one before it, ending where asked", () => {
+  it("trims a clip that only meets the one before it, ending where asked", async () => {
     const dir = project();
     try {
       writeFileSync(join(dir, "index.html"), meeting("19.8", "6.4", "26.2"));
-      expect(run(dir, "trim", "#b", "--end", "29").status).toBe(0);
+      expect((await run(dir, "trim", "#b", "--end", "29")).status).toBe(0);
       const html = readFileSync(join(dir, "index.html"), "utf8");
       expect(clip(html, "b")).toEqual({ start: "26.2", duration: "2.8000000000000007" });
       expect(endOf(html, "b")).toBe(29);
@@ -314,11 +457,11 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("trims up to the next clip's start without ending past it, where no duration lands exactly", () => {
+  it("trims up to the next clip's start without ending past it, where no duration lands exactly", async () => {
     const dir = project();
     try {
       writeFileSync(join(dir, "index.html"), meeting("4.74", "10", "25.74"));
-      expect(run(dir, "trim", "#a", "--end", "25.74").status).toBe(0);
+      expect((await run(dir, "trim", "#a", "--end", "25.74")).status).toBe(0);
       const html = readFileSync(join(dir, "index.html"), "utf8");
       expect(endOf(html, "a")).toBeLessThanOrEqual(25.74);
       expect(visibleAt(html, 25.74, ["a", "b"])).toEqual(["b"]);
@@ -327,12 +470,12 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("trims to frame 20 at 30 fps so that frame shows the next clip and not this one", () => {
+  it("trims to frame 20 at 30 fps so that frame shows the next clip and not this one", async () => {
     const dir = project();
     try {
       writeFileSync(join(dir, "index.html"), meeting("0", "2", "2", ' data-fps="30"'));
-      expect(run(dir, "trim", "#a", "--end", "20f").status).toBe(0);
-      expect(run(dir, "trim", "#b", "--start", "20f").status).toBe(0);
+      expect((await run(dir, "trim", "#a", "--end", "20f")).status).toBe(0);
+      expect((await run(dir, "trim", "#b", "--start", "20f")).status).toBe(0);
       const html = readFileSync(join(dir, "index.html"), "utf8");
       expect([clip(html, "a").duration, clip(html, "b").start]).toEqual([
         "0.6666666666666666",
@@ -351,11 +494,11 @@ describe("timeline edit command", () => {
     ["0.1", "1.1", "1.2"],
   ])(
     "duplicates a clip at %s lasting %s up against the clip at %s, each boundary exact",
-    (aStart, aDuration, bStart) => {
+    async (aStart, aDuration, bStart) => {
       const dir = project();
       try {
         writeFileSync(join(dir, "index.html"), meeting(aStart, aDuration, bStart));
-        expect(run(dir, "duplicate", "#a").status).toBe(0);
+        expect((await run(dir, "duplicate", "#a")).status).toBe(0);
         const html = readFileSync(join(dir, "index.html"), "utf8");
         const ids = ["a", "a-copy", "b"];
         expect(Number(clip(html, "a-copy").start)).toBe(endOf(html, "a"));
@@ -368,33 +511,33 @@ describe("timeline edit command", () => {
     },
   );
 
-  it("refuses an ambiguous reference", () => {
+  it("refuses an ambiguous reference", async () => {
     const dir = project();
     try {
       writeFileSync(
         join(dir, "index.html"),
         `<div data-composition-id="main"><div id="dup" data-start="1" data-duration="2" data-track-index="0"></div><div id="dup" data-start="5" data-duration="2" data-track-index="0"></div></div>`,
       );
-      const result = run(dir, "delete", "#dup");
+      const result = await run(dir, "delete", "#dup");
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain("matches 2 rows");
+      expect(result.stdout).toContain("matches 2 rows");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("refuses snap when the project fps is unknown", () => {
+  it("refuses snap when the project fps is unknown", async () => {
     const dir = project();
     try {
-      const result = run(dir, "move", "#clip", "1.03", "--snap");
+      const result = await run(dir, "move", "#clip", "1.03", "--snap");
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain("set data-fps");
+      expect(result.stdout).toContain("set data-fps");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("refuses a move whose clip would end beyond the composition", () => {
+  it("refuses a move whose clip would end beyond the composition", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hf-timeline-move-bound-"));
     try {
       const indexPath = join(dir, "index.html");
@@ -402,17 +545,17 @@ describe("timeline edit command", () => {
         indexPath,
         `<div data-composition-id="main" data-duration="53"><div id="clip" data-start="1" data-duration="10" data-track-index="0"></div></div>`,
       );
-      const result = run(dir, "move", "#clip", "50");
+      const result = await run(dir, "move", "#clip", "50");
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain("end at 60");
-      expect(result.stderr).toContain("latest valid start 43");
+      expect(result.stdout).toContain("end at 60");
+      expect(result.stdout).toContain("latest valid start 43");
       expect(readFileSync(indexPath, "utf8")).toContain('data-start="1"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("snaps a known project fps to one frame", () => {
+  it("snaps a known project fps to one frame", async () => {
     const dir = project();
     try {
       const indexPath = join(dir, "index.html");
@@ -423,7 +566,7 @@ describe("timeline edit command", () => {
           'data-composition-id="main" data-fps="10"',
         ),
       );
-      const result = run(dir, "move", "#clip", "1.06", "--snap");
+      const result = await run(dir, "move", "#clip", "1.06", "--snap");
       expect(result.status, result.stderr).toBe(0);
       const output = JSON.parse(result.stdout) as {
         after: Array<{ ref: string; start: number }>;
@@ -437,7 +580,7 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("uses the nested composition duration for time bounds", () => {
+  it("uses the nested composition duration for time bounds", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hf-timeline-nested-"));
     try {
       writeFileSync(
@@ -448,27 +591,27 @@ describe("timeline edit command", () => {
         join(dir, "sub.html"),
         `<div data-composition-id="sub" data-duration="3"><div id="inner" data-start="0" data-duration="1" data-track-index="0"></div></div>`,
       );
-      const result = run(dir, "move", "#inner", "45");
+      const result = await run(dir, "move", "#inner", "45");
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain("composition duration");
+      expect(result.stdout).toContain("composition duration");
       expect(readFileSync(join(dir, "sub.html"), "utf8")).toContain('data-start="0"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("keeps --plan JSON aligned with applied JSON and does not write", () => {
+  it("keeps --plan JSON aligned with applied JSON and does not write", async () => {
     const plannedDir = project();
     const appliedDir = project();
     try {
       const before = readFileSync(join(plannedDir, "index.html"), "utf8");
-      const planned = run(plannedDir, "move", "#clip", "+1", "--plan");
+      const planned = await run(plannedDir, "move", "#clip", "+1", "--plan");
       expect(planned.status, planned.stderr).toBe(0);
       const planJson = JSON.parse(planned.stdout) as Record<string, unknown>;
       expect(planJson.planned).toBe(true);
       expect(readFileSync(join(plannedDir, "index.html"), "utf8")).toBe(before);
 
-      const applied = run(appliedDir, "move", "#clip", "+1");
+      const applied = await run(appliedDir, "move", "#clip", "+1");
       expect(applied.status, applied.stderr).toBe(0);
       const appliedJson = JSON.parse(applied.stdout) as Record<string, unknown>;
       expect(appliedJson.planned).toBe(false);
@@ -480,12 +623,12 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("stamps stable ids with ids", () => {
+  it("stamps stable ids with ids", async () => {
     const dir = project();
     try {
       const indexPath = join(dir, "index.html");
       writeFileSync(indexPath, readFileSync(indexPath, "utf8").replace(/ data-hf-id="[^"]+"/g, ""));
-      const result = run(dir, "ids");
+      const result = await run(dir, "ids");
       expect(result.status, result.stderr).toBe(0);
       expect(readFileSync(indexPath, "utf8")).toMatch(/data-hf-id=/);
       const output = JSON.parse(result.stdout) as { after: Array<{ ref: string }> };
@@ -495,10 +638,10 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("sets clip attributes", () => {
+  it("sets clip attributes", async () => {
     const dir = project();
     try {
-      const result = run(dir, "set", "#clip", "volume=0.4", "rate=1.5", "track=2");
+      const result = await run(dir, "set", "#clip", "volume=0.4", "rate=1.5", "track=2");
       expect(result.status, result.stderr).toBe(0);
       const html = readFileSync(join(dir, "index.html"), "utf8");
       expect(html).toContain('data-volume="0.4"');
@@ -509,10 +652,10 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("duplicates with insert-and-ripple", () => {
+  it("duplicates with insert-and-ripple", async () => {
     const dir = project();
     try {
-      const result = run(dir, "duplicate", "#clip", "--at", "3");
+      const result = await run(dir, "duplicate", "#clip", "--at", "3");
       expect(result.status, result.stderr).toBe(0);
       const html = readFileSync(join(dir, "index.html"), "utf8");
       expect(html).toContain('id="clip-copy"');
@@ -523,21 +666,135 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("refuses a trim that would leave a clip one float rounding step long", () => {
+  it.skipIf(!hasFfprobe).each([
+    { name: "natural source", sourceDuration: "", neighbourDuration: 'data-duration="1"' },
+    { name: "natural neighbour", sourceDuration: 'data-duration="1"', neighbourDuration: "" },
+    { name: "both natural", sourceDuration: "", neighbourDuration: "" },
+    {
+      name: "explicit durations",
+      sourceDuration: 'data-duration="1"',
+      neighbourDuration: 'data-duration="1"',
+    },
+    {
+      name: "absolute end shorter than the source",
+      sourceDuration: 'data-end="1.5"',
+      neighbourDuration: 'data-duration="1"',
+      duration: 0.5,
+    },
+  ])(
+    "duplicates with resolved timing and ripples a $name",
+    async ({ sourceDuration, neighbourDuration, duration = 1 }) => {
+      const dir = mkdtempSync(join(tmpdir(), "hf-timeline-duplicate-media-"));
+      try {
+        copyFileSync(
+          resolve(cliEntry, "..", "commands", "__fixtures__", "silent.mp4"),
+          join(dir, "silent.mp4"),
+        );
+        const indexPath = join(dir, "index.html");
+        const source = `<div data-composition-id="main" data-duration="12">
+        <video id="clip" src="silent.mp4" data-start="1" ${sourceDuration} data-track-index="0" muted></video>
+        <video id="neighbour" src="silent.mp4" data-start="${1 + duration}" ${neighbourDuration} data-track-index="0" muted></video>
+        <div id="other-track" data-start="2" data-duration="1" data-track-index="1"></div>
+      </div>`;
+        writeFileSync(indexPath, source);
+        const planned = await run(dir, "duplicate", "#clip", "--plan");
+        expect(planned.status, planned.stderr).toBe(0);
+        expect(readFileSync(indexPath, "utf8")).toBe(source);
+        const expectedRows = [
+          expect.objectContaining({ ref: "#clip", start: 1, duration, end: 1 + duration }),
+          expect.objectContaining({
+            ref: "#clip-copy",
+            start: 1 + duration,
+            duration,
+            end: 1 + 2 * duration,
+          }),
+          expect.objectContaining({
+            ref: "#neighbour",
+            start: 1 + 2 * duration,
+            duration: 1,
+            end: 2 + 2 * duration,
+          }),
+          expect.objectContaining({ ref: "#other-track", start: 2, duration: 1, end: 3 }),
+        ];
+        const plan = JSON.parse(planned.stdout);
+        expect(plan.after).toEqual(expect.arrayContaining(expectedRows));
+        const applied = await run(dir, "duplicate", "#clip");
+        expect(applied.status, applied.stderr).toBe(0);
+        expect(JSON.parse(applied.stdout).after).toEqual(plan.after);
+        const reopened = await runCli(dir, [dir, "--json"]);
+        expect(reopened.status, reopened.stderr).toBe(0);
+        expect(JSON.parse(reopened.stdout)).toMatchObject({
+          timeline: {
+            tracks: expect.arrayContaining([
+              expect.objectContaining({ rows: expect.arrayContaining(expectedRows.slice(0, 3)) }),
+              expect.objectContaining({ rows: expect.arrayContaining([expectedRows[3]]) }),
+            ]),
+          },
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.skipIf(!hasFfprobe)(
+    "preserves a bounded neighbour's duration when rippling past a third clip",
+    async () => {
+      const dir = mkdtempSync(join(tmpdir(), "hf-timeline-duplicate-bounded-"));
+      try {
+        copyFileSync(
+          resolve(cliEntry, "..", "commands", "__fixtures__", "silent.mp4"),
+          join(dir, "silent.mp4"),
+        );
+        const indexPath = join(dir, "index.html");
+        const source = `<div data-composition-id="main" data-duration="12">
+          <video id="clip" src="silent.mp4" data-start="1" data-duration="1" data-track-index="0" muted></video>
+          <video id="next" src="silent.mp4" data-start="2" data-end="2.5" data-track-index="0" muted></video>
+          <video id="third" src="silent.mp4" data-start="2.5" data-duration="1" data-track-index="0" muted></video>
+          <video id="other" src="silent.mp4" data-start="2" data-end="2.5" data-track-index="1" muted></video>
+        </div>`;
+        writeFileSync(indexPath, source);
+        const expectedRows = [
+          expect.objectContaining({ ref: "#clip-copy", start: 2, duration: 1, end: 3 }),
+          expect.objectContaining({ ref: "#next", start: 3, duration: 0.5, end: 3.5 }),
+          expect.objectContaining({ ref: "#third", start: 3.5, duration: 1, end: 4.5 }),
+          expect.objectContaining({ ref: "#other", start: 2, duration: 0.5, end: 2.5 }),
+        ];
+        const planned = await run(dir, "duplicate", "#clip", "--plan");
+        expect(planned.status, planned.stderr).toBe(0);
+        expect(readFileSync(indexPath, "utf8")).toBe(source);
+        expect(JSON.parse(planned.stdout).after).toEqual(expect.arrayContaining(expectedRows));
+
+        const applied = await run(dir, "duplicate", "#clip");
+        expect(applied.status, applied.stderr).toBe(0);
+        expect(JSON.parse(applied.stdout).after).toEqual(JSON.parse(planned.stdout).after);
+        const reopened = await runCli(dir, [dir, "--json"]);
+        expect(reopened.status, reopened.stderr).toBe(0);
+        const rows = JSON.parse(reopened.stdout).timeline.tracks.flatMap(
+          (track: { rows: unknown[] }) => track.rows,
+        );
+        expect(rows).toEqual(expect.arrayContaining(expectedRows));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("refuses a trim that would leave a clip one float rounding step long", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hf-timeline-cli-"));
     try {
       const indexPath = join(dir, "index.html");
       writeFileSync(indexPath, meeting("19.8", "6.4", "26.2"));
-      const result = run(dir, "trim", "#b", "--end", "26.200000000000003");
+      const result = await run(dir, "trim", "#b", "--end", "26.200000000000003");
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain("trim duration must be positive");
+      expect(result.stdout).toContain("trim duration must be positive");
       expect(clip(readFileSync(indexPath, "utf8"), "b").duration).toBe("2");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("moves a clip over pending media, whose unknown length counts as zero", () => {
+  it("moves a clip over pending media, whose unknown length counts as zero", async () => {
     const dir = mkdtempSync(join(tmpdir(), "hf-timeline-cli-"));
     try {
       const indexPath = join(dir, "index.html");
@@ -545,7 +802,7 @@ describe("timeline edit command", () => {
         indexPath,
         `<div data-composition-id="main" data-duration="12"><div id="a" data-hf-id="a" data-start="3" data-duration="1" data-track-index="0"></div><video id="pending" data-hf-id="pending" src="https://example.com/v.mp4" data-start="1" data-track-index="0"></video></div>`,
       );
-      const result = run(dir, "move", "#a", "0.5");
+      const result = await run(dir, "move", "#a", "0.5");
       expect(result.status, result.stderr).toBe(0);
       expect(clip(readFileSync(indexPath, "utf8"), "a").start).toBe("0.5");
     } finally {
@@ -553,7 +810,7 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("refuses duplicate insertion inside a spanning clip", () => {
+  it("refuses duplicate insertion inside a spanning clip", async () => {
     const dir = project();
     try {
       const indexPath = join(dir, "index.html");
@@ -561,16 +818,16 @@ describe("timeline edit command", () => {
         indexPath,
         readFileSync(indexPath, "utf8").replace('data-duration="2"', 'data-duration="4"'),
       );
-      const result = run(dir, "duplicate", "#clip", "--at", "3");
+      const result = await run(dir, "duplicate", "#clip", "--at", "3");
       expect(result.status).toBe(2);
-      expect(result.stderr).toContain("split the spanning clip first");
+      expect(result.stdout).toContain("split the spanning clip first");
       expect(readFileSync(indexPath, "utf8")).not.toContain('id="clip-copy"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("revalidates each apply edit against the previous edit's source", () => {
+  it("revalidates each apply edit against the previous edit's source", async () => {
     const dir = project();
     try {
       const indexPath = join(dir, "index.html");
@@ -586,7 +843,7 @@ describe("timeline edit command", () => {
           { verb: "move", ref: "#clip", time: "+2" },
         ]),
       );
-      const result = run(dir, "apply", planPath);
+      const result = await run(dir, "apply", planPath);
       expect(result.status, result.stderr).toBe(0);
       expect(readFileSync(indexPath, "utf8")).toContain('data-start="4"');
     } finally {
@@ -594,22 +851,77 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("applies a JSON plan atomically and undoes its receipt", () => {
+  describe("a plan that shifts adjacent clips", () => {
+    const row = (id: string, start: number) =>
+      `<div id="${id}" data-hf-id="${id}" data-start="${start}" data-duration="2" data-track-index="0"></div>`;
+    const track = () => {
+      const dir = mkdtempSync(join(tmpdir(), "hf-timeline-shift-"));
+      writeFileSync(
+        join(dir, "index.html"),
+        `<div data-composition-id="main" data-duration="12">${row("a", 0)}${row("b", 2)}${row("c", 4)}</div>`,
+      );
+      return dir;
+    };
+    const apply = (dir: string, edits: object[]) => {
+      const planPath = join(dir, "edits.json");
+      writeFileSync(planPath, JSON.stringify(edits));
+      return run(dir, "apply", planPath);
+    };
+
+    it("applies when each clip moves forward ahead of the clip it passes", async () => {
+      const dir = track();
+      try {
+        const result = await apply(dir, [
+          { verb: "move", ref: "#a", time: "1" },
+          { verb: "move", ref: "#b", time: "3" },
+          { verb: "move", ref: "#c", time: "5" },
+        ]);
+        expect(result.status, result.stdout).toBe(0);
+        const source = readFileSync(join(dir, "index.html"), "utf8");
+        for (const [id, start] of [
+          ["a", 1],
+          ["b", 3],
+          ["c", 5],
+        ] as const)
+          expect(source).toMatch(new RegExp(`id="${id}"[^>]*data-start="${start}"`));
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("refuses a plan whose end state overlaps, and writes nothing", async () => {
+      const dir = track();
+      try {
+        const before = readFileSync(join(dir, "index.html"), "utf8");
+        const result = await apply(dir, [
+          { verb: "move", ref: "#a", time: "1" },
+          { verb: "move", ref: "#b", time: "3" },
+        ]);
+        expect(result.status).toBe(2);
+        expect(result.stdout).toContain("would overlap");
+        expect(readFileSync(join(dir, "index.html"), "utf8")).toBe(before);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("applies a JSON plan atomically and undoes its receipt", async () => {
     const dir = project();
     try {
       const planPath = join(dir, "edits.json");
       writeFileSync(planPath, JSON.stringify([{ verb: "set", ref: "#clip", volume: "0.25" }]));
       const before = readFileSync(join(dir, "index.html"), "utf8");
-      const planned = run(dir, "apply", planPath, "--plan");
+      const planned = await run(dir, "apply", planPath, "--plan");
       expect(planned.status, planned.stderr).toBe(0);
       expect(JSON.parse(planned.stdout)).toMatchObject({ ok: true, planned: true });
       expect(readFileSync(join(dir, "index.html"), "utf8")).toBe(before);
 
-      const applied = run(dir, "apply", planPath);
+      const applied = await run(dir, "apply", planPath);
       expect(applied.status, applied.stderr).toBe(0);
       const appliedJson = JSON.parse(applied.stdout) as { receipt: Array<Record<string, unknown>> };
       expect(readFileSync(join(dir, "index.html"), "utf8")).toContain('data-volume="0.25"');
-      const undone = run(dir, "undo", JSON.stringify(appliedJson.receipt[0]));
+      const undone = await run(dir, "undo", JSON.stringify(appliedJson.receipt[0]));
       expect(undone.status, undone.stderr).toBe(0);
       expect(readFileSync(join(dir, "index.html"), "utf8")).toBe(before);
     } finally {
@@ -619,10 +931,10 @@ describe("timeline edit command", () => {
 
   it.each(["response", "array", "file"])(
     "undoes all files in an apply receipt passed as a %s and returns a redo receipt",
-    (format) => {
+    async (format) => {
       const { dir, files, sources, before, planPath } = batchProject();
       try {
-        const applied = run(dir, "apply", planPath);
+        const applied = await run(dir, "apply", planPath);
         expect(applied.status, applied.stderr).toBe(0);
         const appliedJson: { receipt: Array<Record<string, unknown>> } = JSON.parse(applied.stdout);
         expect(appliedJson.receipt).toHaveLength(2);
@@ -635,12 +947,12 @@ describe("timeline edit command", () => {
           writeFileSync(input, applied.stdout);
         }
 
-        const undone = run(dir, "undo", input);
+        const undone = await run(dir, "undo", input);
         expect(undone.status, undone.stderr).toBe(0);
         expect(JSON.parse(undone.stdout)).toMatchObject({ ok: true, file: files });
         expect(sources()).toEqual(before);
 
-        const redone = run(dir, "undo", undone.stdout);
+        const redone = await run(dir, "undo", undone.stdout);
         expect(redone.status, redone.stderr).toBe(0);
         expect(sources()).toEqual(after);
       } finally {
@@ -651,10 +963,10 @@ describe("timeline edit command", () => {
 
   it.each(["stale", "invalid"])(
     "leaves the whole undo batch untouched when a later receipt is %s",
-    (failure) => {
+    async (failure) => {
       const { dir, sources, planPath } = batchProject();
       try {
-        const applied = run(dir, "apply", planPath);
+        const applied = await run(dir, "apply", planPath);
         expect(applied.status, applied.stderr).toBe(0);
         const appliedJson: { receipt: Array<Record<string, unknown>> } = JSON.parse(applied.stdout);
         if (failure === "stale") {
@@ -667,9 +979,9 @@ describe("timeline edit command", () => {
             ? applied.stdout
             : JSON.stringify([appliedJson.receipt[0], { file: "bad" }]);
 
-        const undone = run(dir, "undo", input);
+        const undone = await run(dir, "undo", input);
         expect(undone.status).toBe(2);
-        expect(JSON.parse(undone.stderr)).toMatchObject({
+        expect(JSON.parse(undone.stdout)).toMatchObject({
           ok: false,
           reason:
             failure === "stale"
@@ -683,17 +995,68 @@ describe("timeline edit command", () => {
     },
   );
 
-  it("undoes a complete timeline ids response", () => {
+  it.each([
+    { format: "single", missing: "target", index: 1 },
+    { format: "single", missing: "backup", index: 1 },
+    { format: "batch", missing: "target", index: 1 },
+    { format: "batch", missing: "backup", index: 1 },
+    { format: "single", missing: "target", index: 0 },
+    { format: "batch", missing: "target", index: 0 },
+  ])(
+    "refuses a $format undo when its $missing at index $index is missing",
+    async ({ format, missing, index }) => {
+      const { dir, files, planPath } = batchProject();
+      try {
+        const applied = await run(dir, "apply", planPath);
+        expect(applied.status, applied.stderr).toBe(0);
+        const receipt: { file: string; backupPath: string } = JSON.parse(applied.stdout).receipt[
+          index
+        ];
+        const missingFile = missing === "target" ? receipt.file : receipt.backupPath;
+        const missingPath = join(dir, missingFile);
+        rmSync(missingPath);
+        const remainingFiles = files.filter((file) => join(dir, file) !== missingPath);
+        const sources = () => remainingFiles.map((file) => readFileSync(join(dir, file), "utf8"));
+        const current = sources();
+        const backupDir = join(dir, ".hyperframes", "backup");
+        const backups = () =>
+          readdirSync(backupDir)
+            .sort()
+            .map((file) => [file, readFileSync(join(backupDir, file), "utf8")]);
+        const currentBackups = backups();
+        const input = format === "single" ? JSON.stringify(receipt) : applied.stdout;
+
+        const undone = await run(dir, "undo", input);
+
+        expect(undone.status, undone.stderr).toBe(2);
+        const reason = `timeline undo: undo file is missing: ${missingFile}`;
+        const fix = "restore the missing target or backup file before retrying undo";
+        expect(JSON.parse(undone.stdout)).toEqual({
+          ok: false,
+          error: { code: "refused", message: reason, hint: fix },
+          reason,
+          fix,
+        });
+        expect(sources()).toEqual(current);
+        expect(backups()).toEqual(currentBackups);
+        expect(existsSync(missingPath)).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("undoes a complete timeline ids response", async () => {
     const dir = project();
     try {
       const indexPath = join(dir, "index.html");
       const before = readFileSync(indexPath, "utf8").replace(/ data-hf-id="[^"]*"/g, "");
       writeFileSync(indexPath, before);
-      const stamped = run(dir, "ids");
+      const stamped = await run(dir, "ids");
       expect(stamped.status, stamped.stderr).toBe(0);
       expect(readFileSync(indexPath, "utf8")).toContain("data-hf-id=");
 
-      const undone = run(dir, "undo", stamped.stdout);
+      const undone = await run(dir, "undo", stamped.stdout);
       expect(undone.status, undone.stderr).toBe(0);
       expect(readFileSync(indexPath, "utf8")).toBe(before);
     } finally {
@@ -701,16 +1064,16 @@ describe("timeline edit command", () => {
     }
   });
 
-  it("accepts an empty receipt from an unchanged apply", () => {
+  it("accepts an empty receipt from an unchanged apply", async () => {
     const dir = project();
     try {
       const before = readFileSync(join(dir, "index.html"), "utf8");
       const planPath = join(dir, "edits.json");
       writeFileSync(planPath, "[]");
-      const applied = run(dir, "apply", planPath);
+      const applied = await run(dir, "apply", planPath);
       expect(applied.status, applied.stderr).toBe(0);
 
-      const undone = run(dir, "undo", applied.stdout);
+      const undone = await run(dir, "undo", applied.stdout);
       expect(undone.status, undone.stderr).toBe(0);
       expect(JSON.parse(undone.stdout)).toMatchObject({ ok: true, receipt: [], file: [] });
       expect(readFileSync(join(dir, "index.html"), "utf8")).toBe(before);
@@ -718,4 +1081,85 @@ describe("timeline edit command", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe.concurrent("timeline move preserves clip length", () => {
+  const cases = [
+    {
+      name: "end-authored clip moving forward",
+      clip: '<div id="clip" data-hf-id="clip" data-start="1" data-end="3" data-track-index="0"></div>',
+      start: 2,
+      duration: 2,
+    },
+    {
+      name: "end-authored clip moving backward",
+      clip: '<div id="clip" data-hf-id="clip" data-start="4" data-end="6" data-track-index="0"></div>',
+      start: 1,
+      duration: 2,
+    },
+    {
+      name: "duration-authored clip",
+      clip: '<div id="clip" data-hf-id="clip" data-start="1" data-duration="2" data-track-index="0"></div>',
+      start: 2,
+      duration: 2,
+    },
+    {
+      name: "image with its default duration",
+      clip: '<img id="clip" data-hf-id="clip" data-start="1" data-track-index="0">',
+      start: 2,
+      duration: 3,
+    },
+  ];
+  for (const planned of [false, true]) {
+    it.each(cases)(
+      `moves $name without changing its length (plan=${planned})`,
+      async ({ clip, start, duration }) => {
+        const dir = mkdtempSync(join(tmpdir(), "hf-timeline-move-length-"));
+        const indexPath = join(dir, "index.html");
+        const source = `<div data-composition-id="main" data-duration="12">${clip}</div>`;
+        writeFileSync(indexPath, source);
+        try {
+          const result = await run(
+            dir,
+            "move",
+            "#clip",
+            String(start),
+            ...(planned ? ["--plan"] : []),
+          );
+          expect(result.status, result.stderr).toBe(0);
+          const output: unknown = JSON.parse(result.stdout);
+          expect(output).toMatchObject({
+            planned,
+            before: expect.arrayContaining([expect.objectContaining({ ref: "#clip", duration })]),
+            after: expect.arrayContaining([
+              expect.objectContaining({ ref: "#clip", start, duration, end: start + duration }),
+            ]),
+          });
+          if (planned) expect(readFileSync(indexPath, "utf8")).toBe(source);
+          else {
+            const inspected = await runCli(dir, [dir, "--json"]);
+            expect(inspected.status, inspected.stderr).toBe(0);
+            expect(JSON.parse(inspected.stdout)).toMatchObject({
+              timeline: {
+                tracks: expect.arrayContaining([
+                  expect.objectContaining({
+                    rows: expect.arrayContaining([
+                      expect.objectContaining({
+                        ref: "#clip",
+                        start,
+                        duration,
+                        end: start + duration,
+                      }),
+                    ]),
+                  }),
+                ]),
+              },
+            });
+          }
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+  }
 });
